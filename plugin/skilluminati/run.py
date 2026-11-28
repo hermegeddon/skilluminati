@@ -386,8 +386,67 @@ def popup_stopped(used: int, cap: int) -> str:
     return f"Skilluminati: stopped after {used} of {cap} calls. Partial result saved."
 
 
-def popup_failed(exc: BaseException, used: int) -> str:
-    return f"Skilluminati: the run failed ({type(exc).__name__}) after {plural(used, 'call')}."
+class PreflightError(RuntimeError):
+    """Sanitized preflight rejection before any run folder, task file or model call is created."""
+
+    def __init__(self, error_code: str, skill: Optional[str] = None) -> None:
+        self.error_code = error_code if error_code in sb_copy.FAILURE_REASONS else "internal_error"
+        self.skill = skill
+        self.reason = failure_reason(self.error_code, skill)
+        super().__init__(self.reason)
+
+
+def failure_reason(error_code: str, skill: Optional[str] = None) -> str:
+    tpl = sb_copy.FAILURE_REASONS.get(error_code, sb_copy.FAILURE_REASONS["internal_error"])
+    safe_skill = sb_paths.safe_name(skill, limit=48) if skill else "this skill"
+    return tpl.format(skill=safe_skill) if "{skill}" in tpl else tpl
+
+
+def classify_failure(exc: BaseException, *, skill: Optional[str] = None, stage: str = "setup") -> tuple[str, str, str]:
+    """Map ``exc`` to ``(error_code, safe_error_type, sanitized_reason)``. Never includes raw ``str(exc)``."""
+    import re
+    raw_type = type(exc).__name__
+    safe_type = raw_type if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,63}", raw_type) else "RuntimeError"
+    explicit = getattr(exc, "error_code", None)
+    if isinstance(explicit, str) and explicit in sb_copy.FAILURE_REASONS:
+        code = explicit
+    elif raw_type == "PluginLlmTrustError":
+        code = "llm_trust_denied"
+    elif raw_type == "NameLeak":
+        code = "name_leak"
+    elif raw_type == "PackError":
+        code = "pack_invalid"
+    elif raw_type == "RubricTampered" or (isinstance(exc, AssertionError) and "rubric" in raw_type.lower()):
+        code = "rubric_invalid"
+    elif isinstance(exc, FileNotFoundError):
+        code = "skill_unreadable" if stage == "setup" and skill else "io_error"
+    elif isinstance(exc, PermissionError):
+        code = "skill_unreadable" if stage == "setup" and skill else "io_error"
+    elif isinstance(exc, OSError):
+        code = "io_error"
+    elif stage in {"replay", "judge"}:
+        code = "provider_error"
+    else:
+        code = "internal_error"
+    return code, safe_type, failure_reason(code, skill)
+
+
+def popup_preflight(exc: PreflightError) -> str:
+    text = sb_copy.PREFLIGHT_PREFIX.format(reason=exc.reason).replace("\n", " ")
+    if len(text) < 120 and "/" not in text:
+        return text
+    short = sb_copy.POPUP_PREFLIGHT.format(code=exc.error_code)
+    return short if len(short) < 120 else short[:116] + "..."
+
+
+def popup_failed(exc: BaseException, used: int, *, code: Optional[str] = None) -> str:
+    import re
+    tag = code or getattr(exc, "error_code", None)
+    if not isinstance(tag, str) or not tag:
+        raw_type = type(exc).__name__
+        tag = raw_type if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,40}", raw_type) else "error"
+    line = sb_copy.POPUP_FAILED.format(code=tag, calls=plural(used, "call"))
+    return line if len(line) < 120 else line[:116] + "..."
 
 
 def _edit(handle: Any, text: str) -> None:
@@ -462,15 +521,16 @@ def finish(run_dir: Optional[Path]) -> Optional[str]:
         return None
 
 
-def announce(run_dir: Path, session_id: str, kind: str, skill: Optional[str], line: str = "") -> bool:
+def announce(run_dir: Path, session_id: str, kind: str, skill: Optional[str], line: str = "",
+             *, status: str = "completed") -> bool:
     """Tell the Desktop half the run ended (``plugin.skilluminati.run.done``) so it can ask the agent
     for the report in the chat the run started from. Public plugin event bridge only. A process with
     no Desktop client drops it (a logged no-op). True when the event was handed over."""
     from . import copy as sb_copy
     what = "the self-test" if kind == "selftest" else (skill or "this skill")
     payload = {"session_id": session_id or "", "run": run_dir.name, "kind": kind, "skill": skill or "",
-               "prompt": sb_copy.SHOW_RESULT_PROMPT.format(what=what),
-               "line": line}  # the one-line verdict, for the page to show in the chat
+               "status": status, "prompt": sb_copy.SHOW_RESULT_PROMPT.format(what=what),
+               "line": line}  # the one-line verdict or failure summary, for the page to show in the chat
     try:
         from hermes_cli.plugin_events import broadcast_plugin_event  # public (plugin guide, pushing events)
     except Exception:
@@ -492,14 +552,48 @@ def close_interrupted() -> None:
         logger.debug("skilluminati: interrupted runs not marked", exc_info=True)
 
 
-def launch(ctx: Any, label: str, guard: sb_llm.CommandGuard, work: Callable[[], Any],
+def _current_stage(holder: Mapping[str, Any], guard: sb_llm.CommandGuard) -> str:
+    runner = holder.get("runner")
+    r_stage = getattr(runner, "stage", None)
+    if isinstance(r_stage, str) and r_stage in {"setup", "replay", "judge", "finalize"}:
+        return r_stage
+    now_label = str(getattr(guard, "now", "") or "").lower()
+    if "judge" in now_label:
+        return "judge"
+    if guard.used > 0:
+        return "replay"
+    stage = holder.get("stage")
+    return stage if isinstance(stage, str) and stage else "setup"
+
+
+def _persist_run_failure(holder: Mapping[str, Any], exc: BaseException, *, kind: str,
+                         skill: Optional[str], guard: sb_llm.CommandGuard) -> tuple[str, str, Optional[Path]]:
+    stage = _current_stage(holder, guard)
+    code, err_type, reason = classify_failure(exc, skill=skill, stage=stage)
+    run_dir = holder.get("run_dir")
+    if isinstance(run_dir, Path):
+        from . import report
+        try:
+            report.save_failure(
+                run_dir, kind=kind, skill=skill, stage=stage, error_code=code,
+                error_type=err_type, reason=reason, attempted_calls=guard.used,
+            )
+        except Exception:
+            logger.exception("skilluminati: failure record could not be saved")
+        return code, reason, run_dir
+    return code, reason, None
+
+
+def launch(ctx: Any, label: str, guard: sb_llm.CommandGuard, work: Callable[..., Any],
            first_line: str, start_line: str, *, session_id: str = "", kind: str = "verdict",
-           skill: Optional[str] = None, background: bool = False) -> str:
+           skill: Optional[str] = None, background: bool = False,
+           holder: Optional[dict[str, Any]] = None) -> str:
     """Start ``work()``. It returns the run folder, or a one-line reason when nothing ran.
 
     When this chat can show a popup (or ``background`` is set) the work goes to a thread and this
     returns ``start_line`` at once. Otherwise the work runs here and this returns the report."""
     from . import report
+    state = holder if holder is not None else {"run_dir": None, "stage": "preflight", "runner": None}
     done = _claim(label, guard)
     if done is None:
         return busy_text() or "Another Skilluminati run is going."
@@ -511,7 +605,16 @@ def launch(ctx: Any, label: str, guard: sb_llm.CommandGuard, work: Callable[[], 
     handle = None if background else _post(ctx, first_line)
     if handle is None and not background:
         try:
-            out = work()
+            try:
+                out = work()
+            except PreflightError as exc:
+                return sb_copy.PREFLIGHT_PREFIX.format(reason=exc.reason)
+            except Exception as exc:
+                logger.exception("skilluminati: foreground run failed")
+                _code, reason, failed_dir = _persist_run_failure(state, exc, kind=kind, skill=skill, guard=guard)
+                if failed_dir is not None:
+                    return report.terminal(failed_dir) or sb_copy.PREFLIGHT_PREFIX.format(reason=reason)
+                return sb_copy.PREFLIGHT_PREFIX.format(reason=reason)
             if isinstance(out, str):
                 return out
             finish(out)
@@ -532,7 +635,7 @@ def launch(ctx: Any, label: str, guard: sb_llm.CommandGuard, work: Callable[[], 
         # the progress.
         ticking = None if surface(ctx) == "desktop" else handle
         ticker = _thread(lambda: _keep_posting(ticking, guard, first_line, ended, info), "skilluminati-progress")
-        run_dir, line = None, ""
+        run_dir, line, status = None, "", "completed"
         try:
             try:
                 out = work()
@@ -541,9 +644,14 @@ def launch(ctx: Any, label: str, guard: sb_llm.CommandGuard, work: Callable[[], 
                 else:
                     run_dir = out
                     line = end_line(run_dir, kind, skill, guard)
-            except Exception as exc:  # never lost silently: the popup says so
+            except PreflightError as exc:
+                logger.info("skilluminati: preflight rejected %r (%s)", skill, exc.error_code)
+                line = popup_preflight(exc)
+            except Exception as exc:  # save durable failure record BEFORE popup updates
                 logger.exception("skilluminati: background run failed")
-                line = popup_failed(exc, guard.used)
+                code, _reason, run_dir = _persist_run_failure(state, exc, kind=kind, skill=skill, guard=guard)
+                status = "failed"
+                line = popup_failed(exc, guard.used, code=code)
             ended.set()
             if ticker is not None:
                 ticker.join(5)
@@ -555,7 +663,10 @@ def launch(ctx: Any, label: str, guard: sb_llm.CommandGuard, work: Callable[[], 
             clear_live()
             _release(done)  # before the event, so the tool no longer reports the run as going
         if run_dir is not None:
-            announce(run_dir, session_id, kind, skill, line)
+            if status == "failed":
+                announce(run_dir, session_id, kind, skill, line, status="failed")
+            else:
+                announce(run_dir, session_id, kind, skill, line)
 
     try:
         _thread(body, "skilluminati-run")
@@ -643,14 +754,19 @@ def run_selftest(ctx: Any, args: list[str], *, session_id: str = "") -> str:
         return f"{text}\n{blocked}"
     guard = sb_llm.CommandGuard(ctx.llm, cap=pl["plan"]["total"])
     guard.per_compare = st.CALLS_PER_PAIR
+    holder: dict[str, Any] = {"run_dir": None, "stage": "setup", "runner": None}
 
     def work() -> Path:
         out_dir = sb_paths.new_run_dir(f"selftest-{pl['run']}", _stamp())
+        holder["run_dir"] = out_dir
         test = st.SelfTest(guard, fixtures_dir=sb_paths.FIXTURES_DIR, out_dir=out_dir, run=pl["run"],
                            routes=pl["routes"], cap=pl["plan"]["total"], log=_progress(out_dir))
+        holder["runner"] = test
         for name in (f"prompts-{pl['run']}.jsonl", f"calls-{pl['run']}.jsonl"):
             sb_paths.private_file(out_dir / name)
+        holder["stage"] = "replay"
         result = test.run()
+        holder["stage"] = "finalize"
         stamp_selftest_models(result, test.caller.calls, guard)
         agg = st.aggregate({pl["run"]: result}, fixtures_dir=sb_paths.FIXTURES_DIR)
         (out_dir / "result.json").write_text(json.dumps({"run": result, "aggregate": agg, **sb_paths.version_stamp()},
@@ -660,7 +776,7 @@ def run_selftest(ctx: Any, args: list[str], *, session_id: str = "") -> str:
 
     start_line = sb_copy.SELFTEST_START_LINE.format(minutes=pl["minutes"])
     return launch(ctx, f"self-test ({pl['run']})", guard, work, popup_started(guard.cap, st.CALLS_PER_PAIR), start_line,
-                  session_id=session_id, kind="selftest")
+                  session_id=session_id, kind="selftest", holder=holder)
 
 
 # ── model ids in result.json, from the call records ─────────────────────────
@@ -723,14 +839,62 @@ def stamp_verdict_models(results: dict[str, Any], calls: list[Mapping[str, Any]]
 
 # ── verdict for one skill ────────────────────────────────────────────────────
 
-def find_tasks(skill: str) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+def _validate_selected_skill(skill: str, skill_md: Path, *, is_pack: bool = False) -> int:
+    """Validate readability, purpose statement and judging rubric before task writes or model calls."""
+    from . import judge as sb_judge, runner as sb_runner
+    try:
+        raw_bytes = Path(skill_md).read_bytes()
+    except OSError as exc:
+        raise PreflightError("pack_invalid" if is_pack else "skill_unreadable", skill) from exc
+    text = raw_bytes.decode("utf-8", errors="replace")
+    if not sb_judge.purpose_statement(text).strip():
+        raise PreflightError("skill_invalid", skill)
+    try:
+        sb_judge.load_rubric(sb_paths.FIXTURES_DIR, sb_runner.JUDGE_MODE_NEW_RUNS)
+    except Exception as exc:
+        raise PreflightError("rubric_invalid", skill) from exc
+    return len(text)
+
+
+def _preflight_installed_skill(skill: str) -> tuple[Path, Path, int]:
+    from . import realrun
+    try:
+        resolved = realrun.resolve_installed_skill(skill)
+    except realrun.SkillResolutionError as exc:
+        raise PreflightError(exc.error_code, skill) from exc
+    chars = _validate_selected_skill(skill, resolved.path, is_pack=False)
+    return resolved.path, resolved.root, chars
+
+
+def _preflight_pack_skill(skill: str) -> tuple[Path, Path, int]:
+    from . import packs
+    try:
+        pack_md = packs.skill_file(skill)
+    except packs.PackError as exc:
+        raise PreflightError("pack_invalid", skill) from exc
+    if pack_md is None:
+        raise PreflightError("pack_not_found", skill)
+    chars = _validate_selected_skill(skill, pack_md, is_pack=True)
+    return pack_md, packs.PACKS_DIR / skill, chars
+
+
+def _has_pack(skill: str) -> bool:
+    try:
+        from . import packs
+        return skill in set(packs.available())
+    except Exception:
+        return False
+
+
+def find_tasks(skill: str, *, skills_dir: Optional[Path] = None) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Your latest uses of ``skill`` from ``state.db`` (read-only), each with the chat as it stood
     when the skill was opened, plus the counts (``uses``, ``eligible``, ``tested``)."""
     from . import mine
     if not mine.default_db_path().is_file():
         return [], {"uses": 0, "eligible": 0, "tested": 0, "loads": 0, "kept": 0, "dropped": {}, "no_db": True}
     from . import realrun
-    return mine.find_tasks_for_run(skill, mine.default_db_path(), realrun.skill_home(skill), TASK_LIMIT)
+    root = Path(skills_dir) if skills_dir is not None else realrun.skill_home(skill)
+    return mine.find_tasks_for_run(skill, mine.default_db_path(), root, TASK_LIMIT)
 
 
 def _task_chars(t: Mapping[str, Any]) -> int:
@@ -759,9 +923,9 @@ def verdict_tokens(tasks: list[Mapping[str, Any]], n_aa: int, skill_chars: int) 
 
 
 def skill_chars(skill: str) -> int:
-    from . import mine, realrun
+    from . import realrun
     try:
-        path = realrun.find_skill_file(realrun.skill_home(skill), skill)
+        path = realrun.resolve_installed_skill_file(skill)
         return len(path.read_text(encoding="utf-8", errors="replace")) if path else 0
     except OSError:
         return 0
@@ -776,10 +940,15 @@ def pack_tasks(skill: str) -> Optional[list[dict[str, Any]]]:
     return packs.tasks_for(skill) or None
 
 
-def choose_tasks(skill: str, source: str) -> tuple[list[dict[str, Any]], dict[str, Any], str]:
+def choose_tasks(skill: str, source: str, *, skills_dir: Optional[Path] = None) -> tuple[list[dict[str, Any]], dict[str, Any], str]:
     """``(tasks, counts, source used)``. See ``start`` for what ``source`` means."""
-    tasks, counts = ([], {"uses": 0, "eligible": 0, "tested": 0, "loads": 0, "kept": 0, "dropped": {}}) \
-        if source == "pack" else find_tasks(skill)
+    empty_counts = {"uses": 0, "eligible": 0, "tested": 0, "loads": 0, "kept": 0, "dropped": {}}
+    if source == "pack":
+        tasks, counts = [], empty_counts
+    elif skills_dir is not None:
+        tasks, counts = find_tasks(skill, skills_dir=skills_dir)
+    else:
+        tasks, counts = find_tasks(skill)
     if source != "history" and len(tasks) < PACK_BELOW:
         pack = pack_tasks(skill)
         if pack:
@@ -787,9 +956,67 @@ def choose_tasks(skill: str, source: str) -> tuple[list[dict[str, Any]], dict[st
     return tasks, counts, "history"
 
 
-def verdict_plan(ctx: Any, skill: str, source: str = "auto") -> dict[str, Any]:
-    from . import commands, realrun
-    tasks, counts, used = choose_tasks(skill, source)
+def verdict_plan(ctx: Any, skill: str, source: str = "auto", *, preflight: bool = False) -> dict[str, Any]:
+    from . import commands, mine, packs, realrun
+    if preflight and realrun._lookup_name_error(skill) is not None:
+        raise PreflightError("skill_denied", skill)
+
+    selected_md: Optional[Path] = None
+    selected_root: Optional[Path] = None
+    chars: Optional[int] = None
+
+    if not preflight:
+        tasks, counts, used = choose_tasks(skill, source)
+    elif source == "pack":
+        try:
+            pack_candidate = pack_tasks(skill)
+        except packs.PackError as exc:
+            raise PreflightError("pack_invalid", skill) from exc
+        if not pack_candidate:
+            raise PreflightError("pack_not_found", skill)
+        if _has_pack(skill):
+            selected_md, selected_root, chars = _preflight_pack_skill(skill)
+        else:
+            selected_md, selected_root, chars = _preflight_installed_skill(skill)
+        tasks, counts, used = list(pack_candidate), {"uses": 0, "eligible": 0, "tested": 0, "loads": 0, "kept": 0, "dropped": {}}, "pack"
+    elif source == "history":
+        has_db = mine.default_db_path().is_file()
+        try:
+            selected_md, selected_root, chars = _preflight_installed_skill(skill)
+        except PreflightError as exc:
+            if not has_db and exc.error_code == "skill_not_found":
+                tasks, counts, used = [], {"uses": 0, "eligible": 0, "tested": 0, "loads": 0, "kept": 0, "dropped": {}, "no_db": True}, "history"
+            else:
+                raise
+        else:
+            tasks, counts, used = choose_tasks(skill, source, skills_dir=selected_root)
+    else:
+        try:
+            maybe_pack = pack_tasks(skill) if (pack_tasks is not _ORIG_PACK_TASKS or _has_pack(skill)) else None
+        except packs.PackError as exc:
+            raise PreflightError("pack_invalid", skill) from exc
+        if maybe_pack is None:
+            # Installed source is known upfront: preflight before history mining!
+            has_db = mine.default_db_path().is_file()
+            try:
+                selected_md, selected_root, chars = _preflight_installed_skill(skill)
+            except PreflightError as exc:
+                if not has_db and exc.error_code == "skill_not_found":
+                    tasks, counts, used = [], {"uses": 0, "eligible": 0, "tested": 0, "loads": 0, "kept": 0, "dropped": {}, "no_db": True}, "history"
+                else:
+                    raise
+            else:
+                tasks, counts, used = choose_tasks(skill, "history", skills_dir=selected_root)
+        else:
+            tasks, counts, used = choose_tasks(skill, source)
+            if used == "pack":
+                if _has_pack(skill):
+                    selected_md, selected_root, chars = _preflight_pack_skill(skill)
+                else:
+                    selected_md, selected_root, chars = _preflight_installed_skill(skill)
+            else:
+                selected_md, selected_root, chars = _preflight_installed_skill(skill)
+
     available = int(counts.get("eligible") or 0) if used == "history" else len(tasks)
     tasks = tasks[:TASK_LIMIT]
     counts = {**counts, "tested": len(tasks)}
@@ -799,12 +1026,16 @@ def verdict_plan(ctx: Any, skill: str, source: str = "auto") -> dict[str, Any]:
     from . import redact as sb_redact
     names = sb_redact.load_names(sb_paths.names_path())
     return {"skill": skill, "tasks": tasks, "counts": counts, "n_aa": n_aa, "total": total, "source": used,
+            "skill_file": selected_md, "skills_dir": selected_root,
             "unused": max(0, available - len(tasks)),
             # F04: the start gate is the lean rule's own minimum, so a run never pays for a sure Unproven.
             "min": max(commands.min_tasks(), sb_verdict.MIN_TESTS), "cap": max_calls(ctx), "routes": routes(ctx),
-            "names_loaded": len(names), "tokens": verdict_tokens(tasks, n_aa, skill_chars(skill)),
+            "names_loaded": len(names), "tokens": verdict_tokens(tasks, n_aa, chars if chars is not None else skill_chars(skill)),
             "minutes": minutes_estimate(total, "verdict", VERDICT_WORKERS, limits.get("seconds_per_call")),
             "limits": limits, "active_model": active_model_id()}
+
+
+_ORIG_PACK_TASKS = pack_tasks
 
 
 def answer_limits(skill: str) -> dict[str, Any]:
@@ -841,20 +1072,21 @@ def start(ctx: Any, skill: str, source: str = "auto", *, session_id: str = "", b
     if blocked:
         return blocked
     guard = sb_llm.CommandGuard(getattr(ctx, "llm", None), cap=0)  # the cap is set once the plan is known
+    holder: dict[str, Any] = {"run_dir": None, "stage": "preflight", "runner": None}
 
     def work() -> Any:
-        pl = verdict_plan(ctx, skill, source)
+        pl = verdict_plan(ctx, skill, source, preflight=True)
         if len(pl["tasks"]) < pl["min"]:
             return not_enough_text(pl)
         if pl["total"] > pl["cap"]:
             return f"Nothing was run: {skill} needs {pl['total']} calls, above max_calls ({pl['cap']})."
         guard.status = plan_line(pl)
         guard.cap = pl["total"]
-        return _verdict_work(pl, skill, guard)
+        return _verdict_work(pl, skill, guard, holder=holder)
 
     start_line = sb_copy.START_LINE.format(skill=skill)
     return launch(ctx, f"test of '{skill}'", guard, work, sb_copy.GETTING_READY.format(skill=skill), start_line,
-                  session_id=session_id, kind="verdict", skill=skill, background=background)
+                  session_id=session_id, kind="verdict", skill=skill, background=background, holder=holder)
 
 
 # Task text fields that come from your chats. The run folder keeps them only after the same
@@ -874,9 +1106,13 @@ def stored_task(task: Mapping[str, Any], names: list[str]) -> dict[str, Any]:
     return out
 
 
-def _verdict_work(pl: Mapping[str, Any], skill: str, guard: sb_llm.CommandGuard) -> Path:
-    from . import realrun
+def _verdict_work(pl: Mapping[str, Any], skill: str, guard: sb_llm.CommandGuard,
+                  *, holder: Optional[dict[str, Any]] = None) -> Path:
+    from . import packs, realrun
     out_dir = sb_paths.new_run_dir(f"verdict-{skill}", _stamp())
+    if holder is not None:
+        holder["run_dir"] = out_dir
+        holder["stage"] = "setup"
     strict_path = sb_paths.private_file(out_dir / "tasks.jsonl")
     frozen_path = sb_paths.private_file(out_dir / "tasks_frozen.jsonl")
     from . import redact as sb_redact
@@ -884,20 +1120,26 @@ def _verdict_work(pl: Mapping[str, Any], skill: str, guard: sb_llm.CommandGuard)
     with strict_path.open("w", encoding="utf-8") as fs, frozen_path.open("w", encoding="utf-8") as ff:
         for t in pl["tasks"]:
             (ff if t.get("frozen_messages") else fs).write(json.dumps(stored_task(t, names), ensure_ascii=False) + "\n")
-    from . import mine, packs
     r = pl["routes"]
-    # A built-in question set brings its own copy of the skill; a history run uses your installed one.
-    skills_dir = packs.PACKS_DIR / skill if pl.get("source") == "pack" else realrun.skill_home(skill)
+    # Use the exact pre-resolved SKILL.md and owning root from preflight; never silently reselect.
+    selected_md = pl.get("skill_file")
+    skills_dir = pl.get("skills_dir") or (packs.PACKS_DIR / skill if pl.get("source") == "pack" else realrun.skill_home(skill))
+    skill_files = {skill: Path(selected_md)} if selected_md is not None else None
     limits = {k: v for k, v in (pl.get("limits") or {}).items() if k != "seconds_per_call"}
     cfg = realrun.RealRunConfig(
-        skills=(skill,), skills_dir=skills_dir, fixtures_dir=sb_paths.FIXTURES_DIR,
+        skills=(skill,), skills_dir=Path(skills_dir), fixtures_dir=sb_paths.FIXTURES_DIR,
         strict_path=strict_path, frozen_path=frozen_path, names_path=sb_paths.names_path(),
         tracked_dir=out_dir, private_dir=out_dir, provider=r["subject"]["provider"],
         subject_model=r["subject"]["model"], judge_model=r["job"]["model"], judge_provider=r["job"]["provider"],
         cap=pl["total"], tasks_per_skill=TASK_LIMIT, aa_tasks=pl["n_aa"], workers=VERDICT_WORKERS,
-        tasks=list(pl["tasks"]), **limits)
+        tasks=list(pl["tasks"]), skill_files=skill_files, **limits)
     runner = realrun.RealRunner(guard, cfg, log=_progress(out_dir))
+    if holder is not None:
+        holder["runner"] = runner
+        holder["stage"] = "replay"
     results = runner.run()
+    if holder is not None:
+        holder["stage"] = "finalize"
     results["counts"] = {k: pl["counts"].get(k) for k in ("uses", "eligible", "tested")}
     results["source"] = pl.get("source")
     stamp_verdict_models(results, _read_calls(out_dir), guard)
@@ -944,13 +1186,13 @@ def _read_calls(out_dir: Path) -> list[dict[str, Any]]:
 
 
 def last_command(args: list[str]) -> str:
-    """``/skilluminati last [skill|selftest]``: the latest finished report, plain lines for the terminal."""
+    """``/skilluminati last [skill|selftest]``: the latest finished or failed report, plain lines for the terminal."""
     from . import report
     want = args[0] if args else None
     going = active_status()
     if going is None:
         close_interrupted()
-    folder = report.find_run(skill=want)
+    folder = report.find_latest_run(skill=want)
     lead = f"A {going['label']} is still going: {going['used']} of {going['cap']} calls.\n" if going else ""
     if folder is None:
         return lead + (f"No finished Skilluminati run for '{want}'." if want else "No finished Skilluminati run yet.")

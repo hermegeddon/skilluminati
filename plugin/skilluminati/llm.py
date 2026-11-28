@@ -54,6 +54,14 @@ class RunawayAnswer(RunStop):
     """A subject answer ignored its output cap. The run stops; the answer is never judged."""
 
 
+class RunFailure(RuntimeError):
+    """A fatal non-partial run failure (such as host LLM trust refusal) that aborts the run without fabricating a verdict."""
+
+    def __init__(self, error_code: str, message: str = "") -> None:
+        super().__init__(message or error_code)
+        self.error_code = error_code
+
+
 #: The output cap is passed down but NOT honoured below the plugin on every route (Claude Agent SDK route:
 #: 128,000 output tokens returned for a 600-token cap). So the plugin never trusts it: a subject answer
 #: whose visible text is over ``RUNAWAY_MAX_CHARS`` characters is a failed call. The token count is not
@@ -148,6 +156,8 @@ def complete(
         )
     except RunStop:
         raise
+    except RunFailure:
+        raise
     except Exception as exc:
         return CallRecord(
             ok=False, requested_provider=provider or "", requested_model=model or "",
@@ -237,9 +247,13 @@ class CommandGuard:
             self.now, self.now_since = str(kw.get("purpose") or ""), time.monotonic()
         try:
             result = self.llm.complete(messages, provider=provider, model=model, **kw)
-        except RunStop:
+        except (RunStop, RunFailure):
             raise
         except Exception as exc:
+            if type(exc).__name__ == "PluginLlmTrustError":
+                self.stop.set()
+                self.reason = "PluginLlmTrustError"
+                raise RunFailure("llm_trust_denied") from exc
             if USAGE_LIMIT_RE.search(str(exc)):
                 raise self.halt(UsageLimit(str(exc))) from exc
             raise

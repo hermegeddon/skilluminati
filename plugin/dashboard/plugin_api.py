@@ -150,7 +150,7 @@ def _clean_heavy(value: Any) -> dict[str, Any] | None:
 
 #: The only run keys the page receives (it reads skill, verdict, model, wins/losses/ties, low/high,
 #: tasks_to_settle, heavy, recommendation, source). Anything else in the file is dropped.
-RUN_KEYS = ("skill", "verdict", "effect", "user_label", "model", "judge", "date", "wins", "losses", "ties",
+RUN_KEYS = ("skill", "status", "verdict", "effect", "user_label", "model", "judge", "date", "wins", "losses", "ties",
             "low", "high", "tasks_to_settle", "heavy", "recommendation", "source", "test_type", "stale", "run")
 _SCALAR = (str, int, float, bool, type(None))
 AA_KEYS = ("model", "judge", "wins", "losses", "ties", "low", "high", "firm", "pooled", "date")
@@ -253,6 +253,10 @@ def read_verdicts(home: Path | None = None) -> dict[str, Any]:
     st = latest_selftest(home)
     if st is not None:
         out["selftest"] = st
+        out["empty"] = False if not out.get("error") else out["empty"]
+    fails = page_failures(home)
+    if fails:
+        out["failures"] = fails
         out["empty"] = False if not out.get("error") else out["empty"]
     block = copy_block()
     if block is not None:
@@ -417,6 +421,32 @@ def page_results(home: Path | None = None) -> list[dict[str, Any]]:
     return out
 
 
+def page_failures(home: Path | None = None) -> list[dict[str, Any]]:
+    """Newest recorded failure per skill (status = 'failed', sanitized scalars only)."""
+    rep = _sub("report")
+    if rep is None or not hasattr(rep, "failed_runs") or not hasattr(rep, "page_failure"):
+        return []
+    seen: set[str] = set()
+    out: list[dict[str, Any]] = []
+    try:
+        folders = rep.failed_runs(data_dir(home) / "runs")
+    except Exception:
+        return []
+    for folder in folders:
+        try:
+            item = rep.page_failure(folder)
+        except Exception:
+            item = None
+        if not isinstance(item, dict):
+            continue
+        key = str(item.get("skill") or item.get("run") or "")
+        if not key or key in seen:
+            continue
+        seen.add(key)
+        out.append({k: v for k, v in item.items() if isinstance(v, _SCALAR)})
+    return out
+
+
 def read_live(home: Path | None = None) -> dict[str, Any]:
     """Just the run going now (same numbers and line as its popup), for the chat strip and sidebar."""
     rep = _sub("report")
@@ -428,8 +458,8 @@ def read_live(home: Path | None = None) -> dict[str, Any]:
 
 def read_page(home: Path | None = None) -> dict[str, Any]:
     """Everything the page shows. Never raises."""
-    out: dict[str, Any] = {"schema": SCHEMA, "skills": [], "results": [], "running": None, "copy": None}
-    for key, fn in (("skills", installed_skills), ("results", page_results)):
+    out: dict[str, Any] = {"schema": SCHEMA, "skills": [], "results": [], "failures": [], "running": None, "copy": None}
+    for key, fn in (("skills", installed_skills), ("results", page_results), ("failures", page_failures)):
         try:
             out[key] = fn(home)
         except Exception:

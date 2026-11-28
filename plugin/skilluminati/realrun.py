@@ -29,14 +29,15 @@ from __future__ import annotations
 
 import datetime as dt
 import hashlib
+import inspect
 import json
 import re
 import threading
 import time
 from concurrent.futures import CancelledError, ThreadPoolExecutor
 from dataclasses import dataclass, field
-from pathlib import Path
-from typing import Any, Callable, Iterable, Optional
+from pathlib import Path, PurePosixPath, PureWindowsPath
+from typing import Any, Callable, Iterable, Mapping, Optional
 
 from . import cost as sb_cost, judge as sb_judge, llm as sb_llm, paths as sb_paths, recommend as sb_recommend, redact as sb_redact, replay, runner as sb_runner, stats, verdict as sb_verdict
 
@@ -73,42 +74,220 @@ class NameLeak(AssertionError):
 
 # ── skills on disk ───────────────────────────────────────────────────────────
 
-def find_skill_file(skills_dir: Path, name: str) -> Optional[Path]:
-    """The SKILL.md under ``skills_dir`` (recursive) whose frontmatter ``name:`` equals ``name``.
-    The folder name is not consulted."""
-    for path in sorted(Path(skills_dir).rglob("SKILL.md")):
-        try:
-            text = path.read_text(encoding="utf-8", errors="replace")
-        except OSError:
-            continue
-        fm, _ = replay.parse_frontmatter(text)
-        if str(fm.get("name", "")).strip() == name:
-            return path
+class SkillResolutionError(LookupError):
+    """Structured skill-lookup failure carrying a closed error_code."""
+
+    def __init__(self, error_code: str, skill: str, detail: str = "") -> None:
+        super().__init__(detail or f"{error_code}: {skill}")
+        self.error_code = error_code
+        self.skill = skill
+
+
+@dataclass(frozen=True)
+class ResolvedSkill:
+    skill: str
+    path: Path
+    root: Path
+    via: str  # "host" | "fallback"
+
+
+def _lookup_name_error(name: str) -> Optional[str]:
+    if not isinstance(name, str) or not name.strip():
+        return "empty skill name"
+    cand = name.strip()
+    win = PureWindowsPath(cand)
+    if PurePosixPath(cand).is_absolute() or win.is_absolute() or win.drive:
+        return "skill name must be relative"
+    if ".." in PurePosixPath(cand).parts or ".." in win.parts:
+        return "skill name cannot traverse parent directories"
     return None
 
 
+def _candidate_rank(path: Path, root: Path) -> tuple[int, str]:
+    try:
+        rel = path.relative_to(root)
+        return len(rel.parts), rel.as_posix()
+    except ValueError:
+        return len(path.parts), path.as_posix()
+
+
+def find_skill_file(skills_dir: Path, name: str) -> Optional[Path]:
+    """The SKILL.md under ``skills_dir`` matching ``name`` with deterministic precedence.
+
+    Walks ordinary directories and exposes only direct ``SKILL.md`` files of linked skill
+    directories (never recursively scanning linked targets). Matches exact frontmatter ``name:``,
+    or directory name only when frontmatter declares no ``name:``.
+    """
+    if _lookup_name_error(name) is not None:
+        return None
+    root = Path(skills_dir)
+    target = name.strip()
+    matches: list[Path] = []
+    for path in sb_cost.iter_skill_files(root):
+        try:
+            text = path.read_text(encoding="utf-8-sig", errors="replace")
+        except OSError:
+            continue
+        fm, _ = replay.parse_frontmatter(text)
+        declared = str(fm.get("name") or "").strip()
+        if declared == target or (not declared and path.parent.name == target):
+            matches.append(path)
+    if not matches:
+        return None
+    matches.sort(key=lambda p: _candidate_rank(p, root))
+    return matches[0]
+
 
 def skills_dirs() -> list[Path]:
-    """Every folder Hermes keeps skills in, in Hermes's own order (yours first, then the ones that
-    ship with Hermes). Outside Hermes (the tests), just your folder."""
+    """Every folder Hermes keeps skills in, in Hermes's own precedence order. Outside Hermes, just
+    your folder."""
     try:
-        from agent.skill_utils import get_all_skills_dirs
-        dirs = [Path(d) for d in get_all_skills_dirs()]
+        from agent import skill_utils as su
+        search_roots = getattr(su, "get_skill_search_roots", None)
+        if callable(search_roots):
+            dirs = [Path(d) for _tier, d in search_roots()]
+        else:
+            all_dirs = getattr(su, "get_all_skills_dirs", None)
+            dirs = [Path(d) for d in all_dirs()] if callable(all_dirs) else []
     except Exception:
         dirs = []
     return dirs or [sb_cost.default_skills_dir()]
 
 
-def skill_home(name: str) -> Path:
-    """The skills folder that holds ``name``. Hermes keeps skills in more than one place: your own
-    (``~/.hermes/skills``) and the ones that ship with Hermes (systematic-debugging
-    ships with Hermes, so a lookup in your folder alone failed). Asks Hermes for its list, in its own
-    order; outside Hermes (the tests) only your folder is searched."""
-    mine_dir = sb_cost.default_skills_dir()
+def _host_resolver() -> Optional[tuple[Callable[..., Any], Callable[..., Any], Callable[..., Any]]]:
+    """Return ``(locate_skill, skill_search_dirs, skill_lookup_path_error)`` from ``tools.skills_tool``
+    when a compatible host resolver is importable, else None."""
+    try:
+        from tools import skills_tool as st
+    except Exception:
+        return None
+    locate = getattr(st, "locate_skill", None)
+    search_dirs = getattr(st, "skill_search_dirs", None)
+    path_err = getattr(st, "skill_lookup_path_error", None)
+    if not (callable(locate) and callable(search_dirs) and callable(path_err)):
+        return None
+    try:
+        if len(inspect.signature(locate).parameters) < 3:
+            return None
+        if len(inspect.signature(path_err).parameters) < 1:
+            return None
+    except (TypeError, ValueError):
+        return None
+    return locate, search_dirs, path_err
+
+
+def _owning_root(skill_md: Path, roots: Iterable[Path], default_root: Path) -> Path:
+    owners = [Path(d) for d in roots if skill_md.is_relative_to(Path(d))]
+    if owners:
+        return max(owners, key=lambda d: len(d.parts))
+    return default_root
+
+
+def _classify_host_error(error_payload: Any) -> str:
+    msg = ""
+    if isinstance(error_payload, str):
+        try:
+            parsed = json.loads(error_payload)
+            msg = str(parsed.get("error") or "") if isinstance(parsed, Mapping) else error_payload
+        except ValueError:
+            msg = error_payload
+    low = msg.lower()
+    if "ambiguous skill name" in low:
+        return "skill_ambiguous"
+    if "quarantined" in low or "cannot contain" in low or "relative path" in low or "disabled" in low:
+        return "skill_denied"
+    return "skill_not_found"
+
+
+def resolve_installed_skill(name: str) -> ResolvedSkill:
+    """Resolve ``name`` to the exact installed ``SKILL.md`` using the host resolver when available.
+
+    Falls back to scanning configured roots only when a compatible host resolver is unavailable,
+    never after an authoritative miss, ambiguity, quarantine or policy denial.
+    """
+    cand = (name or "").strip()
+    if _lookup_name_error(cand) is not None:
+        raise SkillResolutionError("skill_denied", cand)
+
+    resolver = _host_resolver()
+    if resolver is not None:
+        locate_fn, search_dirs_fn, path_err_fn = resolver
+        try:
+            from tools.hosted_tool_policy import host_feature_refusal
+            if host_feature_refusal("skills", "skill_view"):
+                raise SkillResolutionError("skill_denied", cand)
+        except SkillResolutionError:
+            raise
+        except Exception:
+            pass
+
+        if path_err_fn(cand):
+            raise SkillResolutionError("skill_denied", cand)
+
+        local_cat: Optional[str] = None
+        if ":" in cand:
+            ns, _sep, bare = cand.partition(":")
+            if ns == "plugin" and ":" in bare:
+                cand = bare
+                ns, _sep, bare = cand.partition(":")
+            if not re.fullmatch(r"[a-zA-Z0-9_-]+", ns or ""):
+                raise SkillResolutionError("skill_denied", cand)
+            try:
+                from hermes_cli.plugins import discover_plugins, get_plugin_manager
+                discover_plugins()
+                pm = get_plugin_manager()
+                plugin_md = pm.find_plugin_skill(cand)
+                if plugin_md is not None:
+                    p = Path(plugin_md)
+                    if not p.is_file():
+                        raise SkillResolutionError("skill_not_found", cand)
+                    return ResolvedSkill(skill=cand, path=p, root=p.parent.parent, via="host")
+                if pm.list_plugin_skills(ns):
+                    raise SkillResolutionError("skill_not_found", cand)
+            except SkillResolutionError:
+                raise
+            except Exception:
+                pass
+            local_cat = f"{ns}/{bare}" if bare else None
+            if local_cat and path_err_fn(local_cat):
+                raise SkillResolutionError("skill_denied", cand)
+
+        try:
+            roots, active_dir = search_dirs_fn()
+            error_json, _skill_dir, skill_md = locate_fn(cand, local_cat, roots)
+        except SkillResolutionError:
+            raise
+        except Exception as exc:
+            raise SkillResolutionError("internal_error", cand) from exc
+
+        if error_json is not None or skill_md is None:
+            raise SkillResolutionError(_classify_host_error(error_json), cand)
+        md_path = Path(skill_md)
+        root = _owning_root(md_path, [Path(d) for _t, d in roots], Path(active_dir))
+        return ResolvedSkill(skill=cand, path=md_path, root=root, via="host")
+
     for d in skills_dirs():
-        if find_skill_file(d, name) is not None:
-            return d
-    return mine_dir
+        found = find_skill_file(d, cand)
+        if found is not None:
+            return ResolvedSkill(skill=cand, path=found, root=Path(d), via="fallback")
+    raise SkillResolutionError("skill_not_found", cand)
+
+
+def resolve_installed_skill_file(name: str) -> Optional[Path]:
+    """The resolved installed ``SKILL.md`` path for ``name``, or None when absent/denied."""
+    try:
+        return resolve_installed_skill(name).path
+    except SkillResolutionError:
+        return None
+
+
+def skill_home(name: str) -> Path:
+    """The skills folder that holds ``name``. Prefers the host resolver when available; outside
+    Hermes (the tests) walks configured roots with the bounded fallback."""
+    try:
+        return resolve_installed_skill(name).root
+    except SkillResolutionError:
+        return sb_cost.default_skills_dir()
 
 # ── task selection ───────────────────────────────────────────────────────────
 
@@ -206,6 +385,20 @@ def assert_no_names(messages: list[dict[str, Any]], names: list[str]) -> None:
         raise NameLeak(f"deny-list name present in outgoing prompt (length {len(m.group(0))})")
 
 
+def _sanitize_tracked_error(error_type: Any, error: Any) -> str:
+    """Keep closed diagnostic markers in tracked call logs while stripping raw exception payloads."""
+    raw = str(error or "").strip()
+    if not raw:
+        return ""
+    et = str(error_type or "").strip()
+    if et in {sb_llm.EMPTY_ANSWER, sb_llm.RUNAWAY, "ModelMismatch"}:
+        return raw[:300]
+    if sb_runner.USAGE_LIMIT_RE.search(raw):
+        return "provider usage or rate limit reached"
+    safe_et = et if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,63}", et) else "Error"
+    return f"{safe_et}: provider call failed"
+
+
 def tracked_row(row: dict[str, Any]) -> dict[str, Any]:
     """The metadata-only log row: fixed fields, no text. Raises if a text field sneaks in."""
     out = {k: row.get(k) for k in TRACKED_FIELDS}
@@ -213,7 +406,7 @@ def tracked_row(row: dict[str, Any]) -> dict[str, Any]:
         if k in TEXT_FIELDS_FORBIDDEN:
             raise AssertionError(f"text field {k!r} in tracked log")
     if out.get("error"):
-        out["error"] = str(out["error"])[:300]
+        out["error"] = _sanitize_tracked_error(out.get("error_type"), out["error"])
     return out
 
 
@@ -327,6 +520,8 @@ class RealRunConfig:
     disabled_skills: Optional[tuple[str, ...]] = None
     #: The tests to run, already picked (a live run passes them here). ``None`` reads the two files.
     tasks: Optional[list[dict[str, Any]]] = None
+    #: Exact pre-resolved SKILL.md per skill. When set, RealRunner reads it directly and never re-scans.
+    skill_files: Optional[Mapping[str, Path]] = None
 
 
 def heavy_comparison_set(skills_dir: Path, subject_tokens: dict[str, int],
@@ -347,6 +542,7 @@ def heavy_comparison_set(skills_dir: Path, subject_tokens: dict[str, int],
 class RealRunner:
     def __init__(self, llm: Any, cfg: RealRunConfig, *, log: Callable[[str], None] = print) -> None:
         self.llm, self.cfg, self.log = llm, cfg, log
+        self.stage = "setup"
         self.tracked_dir, self.private_dir = Path(cfg.tracked_dir), Path(cfg.private_dir)
         self.tracked_dir.mkdir(parents=True, exist_ok=True)
         self.private_dir.mkdir(parents=True, exist_ok=True)
@@ -369,11 +565,16 @@ class RealRunner:
         self.skill_sha256: dict[str, str] = {}
         self.purposes: dict[str, str] = {}
         for s in cfg.skills:
-            path = find_skill_file(cfg.skills_dir, s)
-            if path is None:
-                raise FileNotFoundError(f"no SKILL.md with frontmatter name {s!r} under {cfg.skills_dir}")
-            raw = path.read_text(encoding="utf-8", errors="replace")
-            self.skill_sha256[s] = hashlib.sha256(path.read_bytes()).hexdigest()  # F03: the file that was tested
+            if cfg.skill_files is not None and s in cfg.skill_files:
+                path = Path(cfg.skill_files[s])
+            else:
+                found = find_skill_file(cfg.skills_dir, s)
+                if found is None:
+                    raise FileNotFoundError(f"no SKILL.md with frontmatter name {s!r} under {cfg.skills_dir}")
+                path = found
+            raw_bytes = path.read_bytes()
+            raw = raw_bytes.decode("utf-8", errors="replace")
+            self.skill_sha256[s] = hashlib.sha256(raw_bytes).hexdigest()  # F03: the file that was tested
             self.skill_load_tokens[s] = sb_cost.estimate_tokens(raw)  # the raw text a skill_view returns
             text, counts = sb_redact.redact(raw, names=self.names)
             # Relative to the skills folder: no home directory or user name reaches a prompt or report.
@@ -446,6 +647,7 @@ class RealRunner:
         return rec
 
     def _subject(self, messages: list[dict[str, Any]], meta: dict[str, Any], label: str) -> sb_llm.CallRecord:
+        self.stage = "replay"
         return self._call(messages, model=self.cfg.subject_model, max_tokens=self.cfg.subject_max_tokens,
                           temperature=self.cfg.subject_temperature, meta={**meta, "role": "subject"}, label=label)
 
@@ -472,6 +674,7 @@ class RealRunner:
 
     def _judge_fn(self, skill: str, system_prompt: str, meta: dict[str, Any]):
         def call(messages: list[dict[str, Any]], label: str) -> sb_llm.CallRecord:
+            self.stage = "judge"
             note = self.judge_guard(messages, skill, system_prompt)
             with self._lock:
                 self.guard_notes.setdefault(skill, {})[note] = self.guard_notes.setdefault(skill, {}).get(note, 0) + 1
@@ -715,9 +918,6 @@ class RealRunner:
         except sb_llm.RunStop as exc:
             self.stopped = {"reason": type(exc).__name__, "error": str(exc)}
             self.log(f"[stop] {type(exc).__name__}: {exc}")
-        except Exception as exc:  # keep partial results, say so
-            self.stopped = {"reason": f"unexpected {type(exc).__name__}", "error": str(exc)[:500]}
-            self.log(f"[stop] unexpected {type(exc).__name__}: {exc}")
         results["stopped_early"] = self.stopped
         rubric_after = sb_judge.sha256_text(self.rubric_path.read_text(encoding="utf-8"))
         results["rubric"] = {"path": self.rubric.path, "mode": self.cfg.judge_mode, "sha256_expected": self.rubric.sha256,
@@ -733,7 +933,7 @@ class RealRunner:
         return results
 
 
-__all__ = ["heavy_comparison_set", "TASKS_PER_SKILL", "AA_TASKS", "CALLS_PER_PAIR", "HARM_WORDS", "REPLAY_NOTE", "TRACKED_FIELDS", "NameLeak", "RealRunConfig",
-           "RealRunner", "find_skill_file", "load_jsonl", "task_hash", "select_tasks", "select_aa_tasks", "plan",
+__all__ = ["heavy_comparison_set", "TASKS_PER_SKILL", "AA_TASKS", "CALLS_PER_PAIR", "HARM_WORDS", "REPLAY_NOTE", "TRACKED_FIELDS", "NameLeak", "SkillResolutionError", "ResolvedSkill", "RealRunConfig",
+           "RealRunner", "find_skill_file", "resolve_installed_skill", "resolve_installed_skill_file", "load_jsonl", "task_hash", "select_tasks", "select_aa_tasks", "plan",
            "redact_messages", "assert_no_names", "tracked_row", "tracked_pair", "reasons_citing_harm", "judge_request",
            "verdict_block"]

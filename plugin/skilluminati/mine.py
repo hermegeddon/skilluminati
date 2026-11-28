@@ -168,9 +168,13 @@ def connect(db_path: str | os.PathLike[str] = DEFAULT_DB) -> sqlite3.Connection:
     # Quote the path so a "?", "#" or "%" in it cannot change the URI's meaning (mode=ro stays in force).
     uri = f"file:{urllib.parse.quote(str(path))}?mode=ro"
     conn = sqlite3.connect(uri, uri=True)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA query_only = 1")  # belt and braces on top of mode=ro
-    return conn
+    try:
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA query_only = 1")  # belt and braces on top of mode=ro
+        return conn
+    except BaseException:
+        conn.close()
+        raise
 
 
 def schema(conn: sqlite3.Connection, tables: Iterable[str] = ("sessions", "messages", "system_prompts")) -> dict[str, list[str]]:
@@ -184,6 +188,25 @@ def schema(conn: sqlite3.Connection, tables: Iterable[str] = ("sessions", "messa
 
 # ── skill name resolution (frontmatter name, not folder) ─────────────────────
 
+def _iter_skill_files(skills_dir: Path) -> list[Path]:
+    """Walk ``skills_dir`` with the shared bounded rule (ordinary dirs + direct linked SKILL.md)."""
+    cost_mod = None
+    try:
+        from . import cost as cost_mod  # type: ignore[no-redef]
+    except ImportError:
+        try:
+            from skilluminati import cost as cost_mod  # type: ignore[no-redef]
+        except ImportError:
+            cost_path = Path(__file__).with_name("cost.py")
+            spec = importlib.util.spec_from_file_location("skilluminati_cost_for_mine", cost_path)
+            if spec is not None and spec.loader is not None:
+                cost_mod = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(cost_mod)
+    if cost_mod is not None and hasattr(cost_mod, "iter_skill_files"):
+        return list(cost_mod.iter_skill_files(skills_dir))
+    return sorted(skills_dir.rglob("SKILL.md")) if skills_dir.is_dir() else []
+
+
 def skill_name_map(skills_dir: str | os.PathLike[str] = DEFAULT_SKILLS_DIR) -> dict[str, str]:
     """Map every folder name and frontmatter name to the frontmatter ``name:``.
 
@@ -193,7 +216,7 @@ def skill_name_map(skills_dir: str | os.PathLike[str] = DEFAULT_SKILLS_DIR) -> d
     mapping: dict[str, str] = {}
     if not root.is_dir():
         return mapping
-    for skill_md in root.rglob("SKILL.md"):
+    for skill_md in _iter_skill_files(root):
         try:
             head = skill_md.read_text(encoding="utf-8", errors="replace")[:4000]
         except OSError:
@@ -803,7 +826,7 @@ def skill_files(skills_dir: str | os.PathLike[str] = DEFAULT_SKILLS_DIR) -> dict
     files: dict[str, Path] = {}
     if not root.is_dir():
         return files
-    for skill_md in sorted(root.rglob("SKILL.md")):
+    for skill_md in _iter_skill_files(root):
         try:
             head = skill_md.read_text(encoding="utf-8", errors="replace")[:4000]
         except OSError:

@@ -22,26 +22,26 @@ def result(args: dict, **kwargs) -> str:
                 lines.append(f"A Skilluminati {going['label']} is still going: {going['used']} of {going['cap']} calls so far.")
             else:
                 lines.append(f"A Skilluminati {going['label']} is starting: reading your past uses of the skill.")
-        folder = report.find_run(skill=skill, run=run_id)
+        if going is None:
+            run.close_interrupted()
+        folder = report.find_latest_run(skill=skill, run=run_id)
         if folder is None:
             what = f"run {run_id!r}" if run_id else (f"Skilluminati run for {skill!r}" if skill else "Skilluminati run")
             lines.append(f"No finished {what} was found." if run_id or skill
                          else "No finished Skilluminati run yet. Start one with /skilluminati <skill> or /skilluminati selftest.")
             return json.dumps({"success": True, "found": False, "report": " ".join(lines)})
+        status = report.run_status(folder)
         text = report.saved_or_built(folder)
         if text is None:
             return json.dumps({"success": False, "error": f"the result in run {folder.name} could not be read"})
         if going:
-            lines.append("The last finished result:")
+            lines.append("The last recorded run:" if status == "failed" else "The last finished result:")
         lines.append(text)
         return json.dumps({"success": True, "found": True, "run": folder.name, "kind": report.run_kind(folder.name),
-                           "report": "\n\n".join(lines),
+                           "status": status, "report": "\n\n".join(lines),
                            "instructions": "Show the report as it is. Add no verdict of your own."})
-    except Exception as exc:  # handlers must not raise
-        try:
-            return json.dumps({"success": False, "error": f"{type(exc).__name__}: {exc}"})
-        except Exception:
-            return '{"success": false, "error": "unserialisable error"}'
+    except Exception as exc:  # handlers must not raise or leak raw exception strings
+        return json.dumps({"success": False, "error": type(exc).__name__})
 
 
 def estimate(args: dict, **kwargs) -> str:
@@ -57,8 +57,5 @@ def estimate(args: dict, **kwargs) -> str:
             if not result["skills"]:
                 result["notes"].append(f"skill {skill!r} not found among enabled skills")
         return json.dumps({"success": True, **result})
-    except Exception as exc:  # handlers must not raise
-        try:
-            return json.dumps({"success": False, "error": f"{type(exc).__name__}: {exc}"})
-        except Exception:
-            return '{"success": false, "error": "unserialisable error"}'
+    except Exception as exc:  # handlers must not raise or leak raw exception strings
+        return json.dumps({"success": False, "error": type(exc).__name__})

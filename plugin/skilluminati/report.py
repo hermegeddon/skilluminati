@@ -14,9 +14,11 @@ Standard library only and no package imports beyond siblings, so the dashboard b
 
 from __future__ import annotations
 
+import datetime as dt
 import json
 import re
 import os
+import tempfile
 import time
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Optional
@@ -27,6 +29,8 @@ from . import paths as sb_paths
 
 REPORT_FILE = "report.md"
 RESULT_FILE = "result.json"
+FAILURE_FILE = "failure.json"
+RUN_STATUSES = ("completed", "failed", "interrupted", "running", "abandoned")
 #: Placeholders older runs wrote where the model id belongs.
 _NOT_A_MODEL = {"", "active", "active model", "none", "null", "unknown", "unknown model"}
 #: Planted-skill order in the self-test table, then anything else.
@@ -76,18 +80,44 @@ def run_skill(run_id: str) -> Optional[str]:
 # ── finding runs ─────────────────────────────────────────────────────────────
 
 def finished_runs(runs_dir: Optional[Path] = None) -> list[Path]:
-    """Run folders that hold a ``result.json``, newest first (folder names start with the stamp)."""
+    """Run folders that hold a valid ``result.json``, newest first (folder names start with the stamp)."""
     root = runs_dir or sb_paths.runs_dir()
     try:
-        dirs = [d for d in root.iterdir() if d.is_dir() and (d / RESULT_FILE).is_file()]
+        dirs = [d for d in root.iterdir() if d.is_dir() and load_result(d) is not None]
     except OSError:
         return []
     return sorted(dirs, key=lambda d: d.name, reverse=True)
 
 
+def failed_runs(runs_dir: Optional[Path] = None) -> list[Path]:
+    """Run folders that hold a valid ``failure.json`` (and no ``result.json``), newest first."""
+    root = runs_dir or sb_paths.runs_dir()
+    try:
+        dirs = [d for d in root.iterdir()
+                if d.is_dir() and not (d / RESULT_FILE).is_file() and load_failure(d) is not None]
+    except OSError:
+        return []
+    return sorted(dirs, key=lambda d: d.name, reverse=True)
+
+
+def _folder_matches_skill(d: Path, want: str, payload: Optional[Mapping[str, Any]] = None) -> bool:
+    slug = sb_paths.safe_name(want).lower()
+    raw = want.strip().lower()
+    if (run_skill(d.name) or "").lower() == slug:
+        return True
+    if isinstance(payload, Mapping):
+        sk = payload.get("skill")
+        if isinstance(sk, str) and (sk.strip().lower() == raw or sb_paths.safe_name(sk).lower() == slug):
+            return True
+        skills = payload.get("skills")
+        if isinstance(skills, list) and any(isinstance(x, str) and (x.strip().lower() == raw or sb_paths.safe_name(x).lower() == slug) for x in skills):
+            return True
+    return False
+
+
 def find_run(*, skill: Optional[str] = None, run: Optional[str] = None,
              runs_dir: Optional[Path] = None) -> Optional[Path]:
-    """The run folder to report: by id, else the newest for ``skill`` ("selftest" = self-tests),
+    """The completed run folder to report: by id, else the newest for ``skill`` ("selftest" = self-tests),
     else the newest of all. Only names directly under the runs folder are accepted."""
     root = runs_dir or sb_paths.runs_dir()
     if run:
@@ -95,7 +125,7 @@ def find_run(*, skill: Optional[str] = None, run: Optional[str] = None,
         if not name or name in {".", ".."}:
             return None
         cand = root / name
-        return cand if (cand / RESULT_FILE).is_file() else None
+        return cand if load_result(cand) is not None else None
     matches = []
     for d in finished_runs(root):
         if not skill:
@@ -104,7 +134,7 @@ def find_run(*, skill: Optional[str] = None, run: Optional[str] = None,
         if s in {"selftest", "self-test"}:
             if run_kind(d.name) == "selftest":
                 matches.append(d)
-        elif (run_skill(d.name) or "").lower() == sb_paths.safe_name(s).lower():
+        elif _folder_matches_skill(d, s, load_result(d)):
             matches.append(d)
     # By name, the newest run that finished (a run stopped by a plugin reload hid
     # the finished verdict). A stopped run is returned only when there is nothing better.
@@ -114,12 +144,98 @@ def find_run(*, skill: Optional[str] = None, run: Optional[str] = None,
     return matches[0] if matches else None
 
 
+def find_latest_run(*, skill: Optional[str] = None, run: Optional[str] = None,
+                    runs_dir: Optional[Path] = None) -> Optional[Path]:
+    """Like ``find_run``, and falls back to the newest recorded ``failure.json`` when no completed
+    verdict exists (or when ``run`` names a failed run folder directly)."""
+    root = runs_dir or sb_paths.runs_dir()
+    if run:
+        name = Path(str(run).strip()).name
+        if not name or name in {".", ".."}:
+            return None
+        cand = root / name
+        return cand if (load_result(cand) is not None or load_failure(cand) is not None) else None
+    completed = find_run(skill=skill, runs_dir=root)
+    if completed is not None:
+        return completed
+    for d in failed_runs(root):
+        if not skill:
+            return d
+        s = str(skill).strip().lower()
+        if s in {"selftest", "self-test"}:
+            if run_kind(d.name) == "selftest":
+                return d
+        elif _folder_matches_skill(d, s, load_failure(d)):
+            return d
+    return None
+
+
 def load_result(run_dir: Path) -> Optional[dict[str, Any]]:
     try:
         data = json.loads((run_dir / RESULT_FILE).read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
     return data if isinstance(data, dict) else None
+
+
+def load_failure(run_dir: Path) -> Optional[dict[str, Any]]:
+    try:
+        data = json.loads((run_dir / FAILURE_FILE).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict) or data.get("status") != "failed":
+        return None
+    return data
+
+
+def save_failure(run_dir: Path, *, kind: str, skill: Optional[str], stage: str, error_code: str,
+                 error_type: str, reason: str, attempted_calls: int) -> Path:
+    """Atomically write ``failure.json`` (0600) and append a sanitized terminal line to ``progress.log``."""
+    run_dir = Path(run_dir)
+    run_dir.mkdir(parents=True, exist_ok=True)
+    safe_type = error_type if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,63}", str(error_type or "")) else "RuntimeError"
+    safe_stage = stage if stage in {"preflight", "setup", "replay", "judge", "finalize"} else "setup"
+    safe_code = error_code if error_code in sb_copy.FAILURE_REASONS else "internal_error"
+    payload: dict[str, Any] = {
+        "schema": 1,
+        "status": "failed",
+        "kind": "selftest" if kind == "selftest" else "verdict",
+        "skill": str(skill) if skill else None,
+        "run": run_dir.name,
+        "failed_at": dt.datetime.now(dt.timezone.utc).astimezone().isoformat(timespec="seconds"),
+        "stage": safe_stage,
+        "error_code": safe_code,
+        "error_type": safe_type,
+        "reason": str(reason),
+        "attempted_calls": max(0, int(attempted_calls or 0)),
+        **sb_paths.version_stamp(),
+    }
+    target = run_dir / FAILURE_FILE
+    fd, tmp = tempfile.mkstemp(prefix=f".{FAILURE_FILE}.", suffix=".tmp", dir=str(run_dir))
+    try:
+        try:
+            os.chmod(tmp, 0o600)
+        except OSError:
+            pass
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(payload, indent=2, ensure_ascii=False) + "\n")
+        os.replace(tmp, target)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+    sb_paths.private_file(target)
+    log_path = sb_paths.private_file(run_dir / "progress.log")
+    try:
+        existing = log_path.read_text(encoding="utf-8", errors="replace") if log_path.is_file() else ""
+        prefix = "" if not existing or existing.endswith("\n") else "\n"
+        with log_path.open("a", encoding="utf-8") as fh:
+            fh.write(f"{prefix}[failed] {safe_code} ({safe_stage}): {reason}\n")
+    except OSError:
+        pass
+    return target
 
 
 def models_from_calls(run_dir: Path) -> list[str]:
@@ -596,14 +712,61 @@ def version_line(result: Mapping[str, Any]) -> Optional[str]:
     return f"Skilluminati {v} (code {code})"
 
 
+def _failure_lines(failure: Mapping[str, Any], *, bold: bool = False) -> list[str]:
+    kind = str(failure.get("kind") or "verdict")
+    skill = str(failure.get("skill") or run_skill(str(failure.get("run") or "")) or "this skill")
+    if kind == "selftest":
+        head = sb_copy.REPORT_FAILED_SELFTEST.format(run="quick")
+    else:
+        head = sb_copy.REPORT_FAILED_SKILL.format(skill=skill)
+    reason = str(failure.get("reason") or sb_copy.FAILURE_REASONS["internal_error"]).strip()
+    first = (f"**{head}**" if bold else head) + (f" {reason}" if reason else "")
+    stage = str(failure.get("stage") or "setup")
+    code = str(failure.get("error_code") or "internal_error")
+    calls = _int(failure.get("attempted_calls"))
+    return [
+        first,
+        sb_copy.REPORT_FAILED_STATUS.format(stage=stage, code=code),
+        sb_copy.REPORT_FAILED_CALLS.format(calls=plural(calls, "call")),
+    ]
+
+
+def _newer_failure_line(run_dir: Path, skill: Optional[str]) -> Optional[str]:
+    if not skill:
+        return None
+    try:
+        runs_root = run_dir.parent
+        for d in failed_runs(runs_root):
+            if d.name <= run_dir.name:
+                break
+            fail = load_failure(d)
+            if fail and _folder_matches_skill(d, skill, fail):
+                return sb_copy.REPORT_NEWER_FAILURE.format(
+                    run=d.name, stage=fail.get("stage") or "setup", code=fail.get("error_code") or "internal_error"
+                )
+    except Exception:
+        return None
+    return None
+
+
 def build(run_dir: Path, *, plain: bool = False, live: bool = False, short: bool = False) -> Optional[str]:
-    """The report for one finished run folder; None when its result cannot be read. ``live`` adds
-    the flags worked out at show time (skill changed, model changed). The build line, when the
-    result has one, comes last."""
+    """The report for one finished or failed run folder; None when neither record can be read.
+    ``live`` adds the flags worked out at show time (skill changed, model changed). The build line,
+    when the record has one, comes last."""
     result = load_result(run_dir)
     if result is None:
-        return None
+        failure = load_failure(run_dir)
+        if failure is None:
+            return None
+        text = "\n".join(_failure_lines(failure, bold=not plain))
+        foot = version_line(failure)
+        return f"{text}\n{foot}" if foot else text
     text = _build(run_dir, result, plain=plain, live=live, short=short)
+    if live and text is not None and run_kind(run_dir.name) == "verdict":
+        skill = run_skill(run_dir.name) or next(iter((result.get("per_skill") or {})), None)
+        newer = _newer_failure_line(run_dir, skill)
+        if newer:
+            text = f"{text}\n{newer}"
     foot = version_line(result)
     return f"{text}\n{foot}" if text is not None and foot else text
 
@@ -631,7 +794,13 @@ def headline(run_dir: Path) -> Optional[str]:
     """One short line for a popup: no model id, no path (under 120 characters)."""
     result = load_result(run_dir)
     if result is None:
-        return None
+        failure = load_failure(run_dir)
+        if failure is None:
+            return None
+        code = str(failure.get("error_code") or "internal_error")
+        calls = plural(_int(failure.get("attempted_calls")), "call")
+        text = sb_copy.POPUP_FAILED.format(code=code, calls=calls)
+        return text if len(text) < 120 else text[:116] + "..."
     if run_kind(run_dir.name) == "selftest" or "aggregate" in result:
         f = _selftest_facts(result, run_dir)
         if f is None:
@@ -828,7 +997,7 @@ def page_result(row: Mapping[str, Any], runs_dir: Optional[Path] = None) -> Opti
     if not counts and isinstance(result, Mapping) and isinstance(result.get("counts"), Mapping):
         counts = result["counts"]
     return {
-        "skill": skill, "key": key, "strength": verdict_strength(row, key), "run": w.get("run"),
+        "skill": skill, "status": "completed", "key": key, "strength": verdict_strength(row, key), "run": w.get("run"),
         "source": row.get("source") if isinstance(row.get("source"), str) else None,
         # times the skill was opened, how many could be replayed, how many this test used (None if unknown)
         "uses": _int(counts["uses"]) if isinstance(counts.get("uses"), int) else None,
@@ -842,6 +1011,32 @@ def page_result(row: Mapping[str, Any], runs_dir: Optional[Path] = None) -> Opti
         "pool_runs": row.get("pool_runs") if isinstance(row.get("pool_runs"), int) else None,
         "pool_line": _pool_line(row),
         "same_judge": _same_judge(row.get("model"), w.get("judge")),
+    }
+
+
+def page_failure(run_dir: Path) -> Optional[dict[str, Any]]:
+    """Sanitized scalar summary of a failed run folder for the Desktop page; None when not failed."""
+    failure = load_failure(run_dir)
+    if failure is None:
+        return None
+    kind = str(failure.get("kind") or run_kind(run_dir.name))
+    skill = failure.get("skill") if isinstance(failure.get("skill"), str) and failure.get("skill") else run_skill(run_dir.name)
+    stamp = run_dir.name.split("-", 2)
+    date = f"{stamp[0][:4]}-{stamp[0][4:6]}-{stamp[0][6:8]}" if len(stamp) > 1 and stamp[0].isdigit() and len(stamp[0]) == 8 else None
+    code = str(failure.get("error_code") or "internal_error")
+    reason = sb_copy.FAILURE_REASONS.get(code, sb_copy.FAILURE_REASONS["internal_error"])
+    if "{skill}" in reason:
+        reason = reason.format(skill=skill or "skill")
+    return {
+        "run": run_dir.name,
+        "skill": skill,
+        "kind": kind,
+        "status": "failed",
+        "stage": str(failure.get("stage") or "setup"),
+        "error_code": code,
+        "reason": reason,
+        "attempted_calls": _int(failure.get("attempted_calls")),
+        "date": date,
     }
 
 
@@ -886,7 +1081,7 @@ def running(runs_dir: Optional[Path] = None, now: Optional[float] = None) -> Opt
     except OSError:
         return None
     for d in dirs:
-        if (d / RESULT_FILE).is_file():
+        if (d / RESULT_FILE).is_file() or (d / FAILURE_FILE).is_file() or _has_interruption_marker(d):
             continue
         try:
             stamps = [f.stat().st_mtime for f in d.iterdir() if f.is_file()] or [d.stat().st_mtime]
@@ -936,11 +1131,46 @@ def _is_live_folder(name: str, live: Optional[Mapping[str, Any]]) -> bool:
     return run_kind(name) == "verdict" and (run_skill(name) or "") == sb_paths.safe_name(str(live.get("skill") or ""))
 
 
+def _has_interruption_marker(run_dir: Path) -> bool:
+    if (run_dir / NOTE_FILE).is_file():
+        return True
+    log = run_dir / "progress.log"
+    try:
+        if log.is_file():
+            text = log.read_text(encoding="utf-8", errors="replace")
+            return any(line.startswith("[stop]") for line in text.splitlines())
+    except OSError:
+        return False
+    return False
+
+
+def run_status(run_dir: Path, *, live: Optional[Mapping[str, Any]] = None, now: Optional[float] = None) -> str:
+    """Canonical run folder status: ``completed`` | ``failed`` | ``running`` | ``interrupted`` | ``abandoned``."""
+    now = time.time() if now is None else now
+    if load_result(run_dir) is not None:
+        return "completed"
+    if load_failure(run_dir) is not None:
+        return "failed"
+    if _has_interruption_marker(run_dir):
+        return "interrupted"
+    if live is None:
+        live = _live_info(run_dir.parent, now)
+    if _is_live_folder(run_dir.name, live):
+        return "running"
+    try:
+        stamps = [f.stat().st_mtime for f in run_dir.iterdir() if f.is_file()] or [run_dir.stat().st_mtime]
+        if (run_dir / "calls.jsonl").is_file() and now - max(stamps) <= RUNNING_STALE_S:
+            return "running"
+    except OSError:
+        pass
+    return "abandoned"
+
+
 def mark_interrupted(runs_dir: Optional[Path] = None, now: Optional[float] = None) -> list[Path]:
-    """Close run folders a Hermes restart cut off: no ``result.json``, no ``[stop]`` line in
-    ``progress.log``, no file written for ``RUNNING_STALE_S``, and not the run ``live.json`` says is
-    going. Adds one ``[stop]`` line and a ``NOTE.txt`` (0600). Only touches run folders; idempotent
-    (the ``[stop]`` line it adds is what makes a second pass skip the folder). Never raises."""
+    """Close run folders a Hermes restart cut off: no ``result.json``, no ``failure.json``, no
+    ``[stop]``/``[failed]`` line in ``progress.log``, no file written for ``RUNNING_STALE_S``, and
+    not the run ``live.json`` says is going. Adds one ``[stop]`` line and a ``NOTE.txt`` (0600).
+    Only touches run folders; idempotent. Never raises."""
     from . import copy as sb_copy
     root = runs_dir or sb_paths.runs_dir()
     now = time.time() if now is None else now
@@ -953,13 +1183,14 @@ def mark_interrupted(runs_dir: Optional[Path] = None, now: Optional[float] = Non
     for d in sorted(dirs, key=lambda p: p.name):
         try:
             log = d / "progress.log"
-            if (d / RESULT_FILE).exists() or not log.is_file() or _is_live_folder(d.name, live):
+            if ((d / RESULT_FILE).exists() or (d / FAILURE_FILE).exists() or (d / NOTE_FILE).exists()
+                    or not log.is_file() or _is_live_folder(d.name, live)):
                 continue
             stamps = [f.stat().st_mtime for f in d.iterdir() if f.is_file()]
             if not stamps or now - max(stamps) <= RUNNING_STALE_S:
                 continue
             text = log.read_text(encoding="utf-8", errors="replace")
-            if any(line.startswith("[stop]") for line in text.splitlines()):
+            if any(line.startswith(("[stop]", "[failed]")) for line in text.splitlines()):
                 continue
             with log.open("a", encoding="utf-8") as fh:
                 fh.write(("" if not text or text.endswith("\n") else "\n") + sb_copy.INTERRUPTED_STOP + "\n")
@@ -971,7 +1202,9 @@ def mark_interrupted(runs_dir: Optional[Path] = None, now: Optional[float] = Non
     return out
 
 
-__all__ = ["REPORT_FILE", "mark_interrupted", "CAVEAT", "plural", "real_model", "finished_runs", "find_run", "load_result",
-           "models_from_calls", "next_step_text", "build", "version_line", "headline", "save", "saved_or_built", "terminal",
-           "run_kind", "run_skill", "lost_reasons", "clean_reason", "VERDICT_KEYS", "verdict_key", "verdict_strength", "working",
-           "page_result", "running"]
+__all__ = ["REPORT_FILE", "RESULT_FILE", "FAILURE_FILE", "RUN_STATUSES", "mark_interrupted", "run_status",
+           "CAVEAT", "plural", "real_model", "finished_runs", "failed_runs", "find_run", "find_latest_run",
+           "load_result", "load_failure", "save_failure", "models_from_calls", "next_step_text", "build",
+           "version_line", "headline", "save", "saved_or_built", "terminal", "run_kind", "run_skill",
+           "lost_reasons", "clean_reason", "VERDICT_KEYS", "verdict_key", "verdict_strength", "working",
+           "page_result", "page_failure", "running"]

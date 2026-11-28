@@ -313,10 +313,33 @@ function Counts({ r, c }) {
   })
 }
 
+function FailedWorking({ f, c }) {
+  const lines = [
+    str(f.reason) || str(c.failed_meaning),
+    fill(c.failed_stage, { stage: str(f.stage) || 'setup', code: str(f.error_code) || 'error' }),
+    fill(c.failed_calls, { calls: thousands(f.attempted_calls) })
+  ]
+  if (f.run) lines.push(fill(c.working_run, { run: str(f.run) }))
+  return jsx('div', {
+    style: { display: 'flex', flexDirection: 'column', gap: 6, padding: '10px 12px', marginTop: 6, borderRadius: 4, background: 'var(--ui-bg-quaternary)', fontSize: 12.5, lineHeight: 1.5, maxWidth: '72ch', ...SECONDARY },
+    children: lines.filter(Boolean).map((l, i) => jsx('p', { style: { margin: 0, color: i === 0 ? 'var(--ui-text-primary)' : undefined }, children: l }, i))
+  })
+}
+
 function ResultCell({ x, c, run, oneJudge }) {
   const r = x.r
+  const f = x.f
   if (run && run.skill === x.name) {
     return jsxs('span', { style: { display: 'flex', alignItems: 'center', gap: 6, ...SECONDARY }, children: [jsx(Codicon, { name: 'loading', spinning: true, size: '0.8rem' }), num(run.done) != null && num(run.total) ? fill(c.running_count, run) : ''] })
+  }
+  if (!r && f) {
+    return jsxs('span', {
+      style: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' },
+      children: [
+        jsx(Tip, { label: str(f.reason) || str(c.failed_meaning), children: jsx('span', { style: { cursor: 'help' }, children: jsx(Badge, { variant: 'destructive', className: 'text-xs', children: str(c.failed_word) }) }) }),
+        jsx('span', { style: { fontSize: 11.5, ...SECONDARY }, children: fill(c.failed_calls, { calls: thousands(f.attempted_calls) }) })
+      ]
+    })
   }
   if (!r) return jsx('span', { style: SECONDARY, children: str(c.not_tested) })
   return jsxs('span', {
@@ -342,7 +365,7 @@ function SkillRow({ x, c, busy, run, oneJudge }) {
           jsxs('span', {
             style: { display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 },
             children: [
-              jsx('span', { translate: 'no', title: x.name, style: { fontWeight: x.r ? 600 : 500, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }, children: x.name }),
+              jsx('span', { translate: 'no', title: x.name, style: { fontWeight: x.r || x.f ? 600 : 500, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }, children: x.name }),
               (x.r ? x.r.source === 'pack' : s.pack) ? jsx(Tip, { label: str(c.pack_tip), children: jsx(Badge, { variant: 'outline', size: 'xs', children: str(c.pack_mark) }) }) : null
             ]
           }),
@@ -351,23 +374,26 @@ function SkillRow({ x, c, busy, run, oneJudge }) {
             ? jsx(Tip, { label: fill(c.tokens_tip, { n: thousands(s.prompt_tokens), load: thousands(s.load_tokens) }), children: jsx('span', { style: { ...SECONDARY, ...NUMERIC, whiteSpace: 'nowrap', cursor: 'help' }, children: fill(c.tokens_per_prompt, { n: thousands(s.load_tokens) }) }) })
             : jsx('span', {}),
           jsx(ResultCell, { x, c, run, oneJudge }),
-          jsx('span', { style: { justifySelf: 'end' }, children: run && run.skill === x.name ? null : jsx(TestButton, { skill: x.name, label: str(x.r ? c.test_again : c.test_button), c, busy }) })
+          jsx('span', { style: { justifySelf: 'end' }, children: run && run.skill === x.name ? null : jsx(TestButton, { skill: x.name, label: str(x.r || x.f ? c.test_again : c.test_button), c, busy }) })
         ]
       }),
       // Native disclosure: keyboard and screen-reader friendly, no state to keep.
-      x.r ? jsxs('details', { style: { marginTop: 4 }, children: [jsx('summary', { style: SUMMARY, children: str(c.show_working) }), jsx(Working, { r: x.r, c })] }) : null
+      x.r ? jsxs('details', { style: { marginTop: 4 }, children: [jsx('summary', { style: SUMMARY, children: str(c.show_working) }), jsx(Working, { r: x.r, c })] })
+        : x.f ? jsxs('details', { style: { marginTop: 4 }, children: [jsx('summary', { style: SUMMARY, children: str(c.show_working) }), jsx(FailedWorking, { f: x.f, c })] }) : null
     ]
   })
 }
 
-// Tested skills first, then by how often you use them. A result whose skill folder is gone still shows.
-function tableRows(skills, results) {
+// Tested skills first, then failed ones, then by how often you use them. A result whose skill folder is gone still shows.
+function tableRows(skills, results, failures) {
   const byName = new Map(results.map((r) => [r.skill, r]))
-  const rows = skills.map((s) => ({ name: s.name, s, r: byName.get(s.name) || null }))
+  const byFail = new Map((Array.isArray(failures) ? failures : []).filter((f) => f && typeof f.skill === 'string').map((f) => [f.skill, f]))
+  const rows = skills.map((s) => ({ name: s.name, s, r: byName.get(s.name) || null, f: byFail.get(s.name) || null }))
   const listed = new Set(skills.map((s) => s.name))
-  for (const r of results) if (!listed.has(r.skill)) rows.push({ name: r.skill, s: null, r })
+  for (const r of results) if (!listed.has(r.skill)) { listed.add(r.skill); rows.push({ name: r.skill, s: null, r, f: byFail.get(r.skill) || null }) }
+  for (const [name, f] of byFail.entries()) if (!listed.has(name)) rows.push({ name, s: null, r: null, f })
   const uses = (x) => (x.s && num(x.s.uses)) || 0
-  return rows.sort((a, b) => (b.r ? 1 : 0) - (a.r ? 1 : 0) || uses(b) - uses(a))
+  return rows.sort((a, b) => (b.r ? 2 : b.f ? 1 : 0) - (a.r ? 2 : a.f ? 1 : 0) || uses(b) - uses(a))
 }
 
 function SkillTable({ rows, c, busy, run, oneJudge }) {
@@ -407,10 +433,11 @@ function SkillTable({ rows, c, busy, run, oneJudge }) {
 function Page({ d }) {
   const c = obj(d.copy)
   const results = Array.isArray(d.results) ? d.results.filter((r) => r && typeof r.skill === 'string') : []
+  const failures = Array.isArray(d.failures) ? d.failures.filter((f) => f && f.status === 'failed') : []
   const skills = Array.isArray(d.skills) ? d.skills.filter((s) => s && typeof s.name === 'string') : []
   const live = useValue(liveRun)
   const run = live || (d.running && typeof d.running === 'object' ? d.running : null)
-  const rows = tableRows(skills, results)
+  const rows = tableRows(skills, results, failures)
   const untested = rows.filter((x) => !x.r && !(run && run.skill === x.name)).length
   // Every result graded by the model it tested: say so once, not on every row.
   const oneJudge = results.length > 0 && results.every((r) => Boolean(r.same_judge))
@@ -564,6 +591,7 @@ function payloadOf(event) {
     run: typeof p.run === 'string' ? p.run : '',
     sessionId: typeof p.session_id === 'string' && p.session_id ? p.session_id : null,
     kind: p.kind === 'selftest' ? 'selftest' : 'verdict',
+    status: p.status === 'failed' ? 'failed' : 'completed',
     skill: typeof p.skill === 'string' && SKILL_NAME.test(p.skill) ? p.skill : ''
   }
 }
@@ -615,13 +643,14 @@ async function showInChat(sessionId, prompt) {
 }
 
 // One line, two buttons. Never sends on its own.
-async function offer(sessionId, kind, skill) {
+async function offer(sessionId, kind, skill, status) {
   copyTried = false // a run just finished, so the backend is up: worth one more try
   const c = await loadCopy()
   const prompt = resultPrompt(c, kind, skill)
+  const failed = status === 'failed'
   host.notify({
-    kind: 'success',
-    message: str(c.run_done_ready) || ID,
+    kind: failed ? 'warning' : 'success',
+    message: str(failed ? c.run_done_failed : c.run_done_ready) || ID,
     durationMs: 60000,
     action: { label: str(c.run_done_show) || ID, onClick: () => { showInChat(sessionId, prompt) } },
     secondaryAction: { label: str(c.run_done_open) || ID, onClick: () => host.navigate(ROUTE) }
@@ -630,12 +659,12 @@ async function offer(sessionId, kind, skill) {
 
 function onRunDone(event) {
   liveRun.set(null)  // the strip and the sidebar spinner go away at once
-  const { run, sessionId, kind, skill } = payloadOf(event)
+  const { run, sessionId, kind, status, skill } = payloadOf(event)
   if (!run || handled.has(run)) return
   handled.add(run)
   // Never sends on its own: the result line goes into the chat only when you click "Show in chat"
   // (a plugin must not start a chat turn without a click).
-  offer(sessionId, kind, skill)
+  offer(sessionId, kind, skill, status)
 }
 
 export default {

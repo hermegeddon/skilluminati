@@ -163,6 +163,6 @@ def handle_skilluminati(raw_args: str, *, session_id: str = "") -> str:
         if head.startswith("-"):
             return f"Unknown option '{parts[0]}'.\n\n{USAGE}"
         return run.start(_ctx, parts[0], session_id=str(session_id or ""))
-    except Exception as exc:  # last-resort guard
-        return f"/skilluminati failed: {type(exc).__name__}: {exc}"
+    except Exception as exc:  # last-resort guard; never echo raw exception strings
+        return f"/skilluminati failed ({type(exc).__name__})."
 

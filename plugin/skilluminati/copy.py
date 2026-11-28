@@ -143,6 +143,31 @@ INTERRUPTED_STOP = "[stop] Interrupted: Hermes stopped during this run"
 INTERRUPTED_NOTE = ("This run was cut off: Hermes stopped while it was going. Nothing was saved from it, "
                     "and no result was stored. Run the test again to get a result.")
 
+#: Closed, sanitized failure reasons keyed by error_code (never raw exception text, prompts or paths).
+FAILURE_REASONS = {
+    "skill_not_found": "Skill '{skill}' was not found in your active Hermes skills folders.",
+    "skill_ambiguous": "More than one installed skill matches '{skill}'. Pass its relative folder path or rename the duplicate.",
+    "skill_denied": "Hermes refused access to skill '{skill}' (path policy, quarantine or disabled skills feature).",
+    "skill_unreadable": "The selected SKILL.md for '{skill}' could not be read. Check that the skill is still installed, then try again.",
+    "skill_invalid": "Skill '{skill}' has no description or 'Use when' line in SKILL.md, which the Owl needs to judge it.",
+    "pack_not_found": "Skill '{skill}' has no built-in question set.",
+    "pack_invalid": "The built-in question set for '{skill}' is missing or failed its checksum check.",
+    "rubric_invalid": "The bundled judging rubric is missing or failed its checksum check. Reinstall the plugin.",
+    "name_leak": "Redaction check halted the run because a deny-list name remained in an outgoing prompt.",
+    "llm_trust_denied": "Hermes refused a model call under plugins.entries.skilluminati.llm. Check allowed_models and override settings.",
+    "provider_error": "A model call failed unexpectedly before a verdict could be saved. Check your active provider and try again.",
+    "io_error": "A run file could not be read or written under plugin-data. Check disk space and permissions.",
+    "internal_error": "An unexpected internal error stopped the run before a verdict could be saved. Check the gateway log.",
+}
+PREFLIGHT_PREFIX = "Nothing was run: {reason}"
+POPUP_PREFLIGHT = "Skilluminati: nothing was run ({code})."
+POPUP_FAILED = "Skilluminati: the run failed ({code}) after {calls}."
+REPORT_FAILED_SKILL = "{skill}: Run failed."
+REPORT_FAILED_SELFTEST = "Skilluminati self-test ({run}): Run failed."
+REPORT_FAILED_STATUS = "Status: failed (stage: {stage}, code: {code})."
+REPORT_FAILED_CALLS = "Calls attempted: {calls}."
+REPORT_NEWER_FAILURE = "Note: a newer attempt ({run}) failed during {stage} ({code})."
+
 #: The line the Desktop half sends to the agent, on the user's behalf, when a run ends. It names the
 #: tool so a host that loads tools on demand finds it. ``{what}`` = the skill name or "the self-test".
 SHOW_RESULT_PROMPT = "Show my Skilluminati result for {what} (skilluminati_result tool)."
@@ -397,6 +422,12 @@ STRIP_STOP_NO = "Keep going"
 #: the prompt text in the run.done event is ignored. ``{what}`` is the skill name or RUN_DONE_SELFTEST.
 RUN_DONE_PROMPT = SHOW_RESULT_PROMPT
 RUN_DONE_SELFTEST = "the self-test"
+RUN_DONE_FAILED = "Skilluminati: the run failed. Open the page for details."
+FAILED_WORD = "Failed"
+FAILED_MEANING = "The run failed before producing a verdict."
+FAILED_STAGE = "Stage: {stage} ({code})."
+FAILED_CALLS = "Calls attempted: {calls}."
+
 
 
 # --- W4 gate 2 ---

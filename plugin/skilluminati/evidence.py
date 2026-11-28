@@ -58,8 +58,11 @@ def live_skill_file(skill: str, source: Any = None) -> Optional[Path]:
     from . import realrun
     if is_pack(source):
         from . import packs
-        return realrun.find_skill_file(packs.PACKS_DIR / skill, skill)
-    return realrun.find_skill_file(realrun.skill_home(skill), skill)
+        try:
+            return packs.skill_file(skill)
+        except packs.PackError:
+            return None
+    return realrun.resolve_installed_skill_file(skill)
 
 
 def live_skill_sha256(skill: str, source: Any = None, *, fresh: bool = False) -> Optional[str]:

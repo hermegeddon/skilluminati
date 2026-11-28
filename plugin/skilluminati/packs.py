@@ -67,13 +67,23 @@ def available(root: Optional[Path] = None) -> list[str]:
     return sorted(p.name for p in base.iterdir() if _folder(p.name, base)) if base.is_dir() else []
 
 
+def skill_file(skill: str, *, root: Optional[Path] = None) -> Optional[Path]:
+    """The packaged ``SKILL.md`` path for ``skill`` after verifying ``SHA256SUMS``, else None."""
+    folder = _folder(skill, root)
+    if folder and (folder / "SKILL.md").is_file():
+        _checked(folder, "SKILL.md")
+        return folder / "SKILL.md"
+    return None
+
+
 def skill_text(skill: str, *, root: Optional[Path] = None, skills_dir: Optional[Path] = None) -> Optional[str]:
     """The skill's SKILL.md: the copy in the pack if it has one, else the user's installed copy."""
     folder = _folder(skill, root)
     if folder and (folder / "SKILL.md").is_file():
         return _checked(folder, "SKILL.md")
-    from . import mine, realrun  # the same lookup a history run uses
-    path = realrun.find_skill_file(skills_dir or realrun.skill_home(skill), skill)
+    from . import realrun  # the same lookup a history run uses
+    path = (realrun.find_skill_file(skills_dir, skill)
+            if skills_dir is not None else realrun.resolve_installed_skill_file(skill))
     return path.read_text(encoding="utf-8", errors="replace") if path else None
 
 

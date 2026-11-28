@@ -49,7 +49,11 @@ CHARS_PER_TOKEN = 4
 DESC_LIMIT = 60  # agent/skill_utils.py:846 SKILL_PROMPT_DESC_LIMIT
 INDEX_INDENT = "    "
 SUPPORT_DIRS = frozenset(("references", "templates", "assets", "scripts"))  # agent/skill_utils.py:36
-EXCLUDED_DIRS = frozenset(("node_modules", "venv", "site-packages", "__pycache__"))  # agent/skill_utils.py:28
+EXCLUDED_DIRS = frozenset((
+    "node_modules", "venv", "site-packages", "__pycache__",
+    ".git", ".github", ".hub", ".archive", ".curator_backups", ".locks", ".hermes-dist",
+    ".venv", ".tox", ".nox", ".pytest_cache", ".mypy_cache", ".ruff_cache",
+))  # agent/skill_utils.py:28
 
 # SOURCE: hermes-agent agent/usage_pricing.py: list INPUT price, USD per million tokens.
 #   claude-opus-5-5: line 165 ``_OPUS_5_5 = ("4.00", "20.00", "0.20", "5.00")`` (input 4.00),
@@ -219,27 +223,88 @@ def default_skills_dir() -> Path:
     return hermes_home() / "skills"
 
 
+def _is_link(path: Path) -> bool:
+    """True when ``path`` is a symlink or Windows reparse point (such as an NTFS junction)."""
+    try:
+        if path.is_symlink():
+            return True
+        is_junction = getattr(path, "is_junction", None)
+        if callable(is_junction) and is_junction():
+            return True
+        st = os.lstat(path)
+        return bool(getattr(st, "st_reparse_tag", 0))
+    except OSError:
+        return True
+
+
+def iter_skill_files(skills_dir: Path | str | None = None) -> list[Path]:
+    """Ordered ``SKILL.md`` files under ``skills_dir``.
+
+    Walks ordinary directories recursively (skipping dot-dirs, excluded dirs, and support dirs of a
+    skill package). When a child directory is a symlink or junction, exposes only its direct
+    ``SKILL.md`` and never scans inside the linked target, avoiding symlink cycles and unrelated
+    linked subtrees.
+    """
+    root = Path(skills_dir) if skills_dir else default_skills_dir()
+    try:
+        if not root.is_dir():
+            return []
+    except OSError:
+        return []
+
+    found: list[Path] = []
+
+    def walk_ordinary(cur: Path) -> None:
+        try:
+            with os.scandir(cur) as it:
+                entries = sorted(it, key=lambda e: e.name)
+        except OSError:
+            return
+        skill_md = cur / "SKILL.md"
+        try:
+            has_skill = any(e.name == "SKILL.md" for e in entries) and skill_md.is_file()
+        except OSError:
+            has_skill = False
+        if has_skill:
+            found.append(skill_md)
+        for entry in entries:
+            name = entry.name
+            if name == "SKILL.md" or name.startswith(".") or name in EXCLUDED_DIRS:
+                continue
+            if has_skill and name in SUPPORT_DIRS:
+                continue
+            child = cur / name
+            if _is_link(child):
+                direct = child / "SKILL.md"
+                try:
+                    if child.is_dir() and direct.is_file():
+                        found.append(direct)
+                except OSError:
+                    continue
+                continue
+            try:
+                if entry.is_dir(follow_symlinks=False):
+                    walk_ordinary(child)
+            except OSError:
+                continue
+
+    walk_ordinary(root)
+    return found
+
+
 def scan_skills(skills_dir=None, disabled=()) -> list[dict]:
     """Every SKILL.md under *skills_dir* (dot-dirs skipped), keyed by frontmatter ``name``."""
     root = Path(skills_dir) if skills_dir else default_skills_dir()
     disabled = {str(d).strip() for d in (disabled or ()) if str(d).strip()}
     found: list[dict] = []
     seen: set[str] = set()
-    if not root.is_dir():
-        return found
-    for dirpath, dirs, files in os.walk(root, followlinks=False):
-        has_skill = "SKILL.md" in files
-        dirs[:] = sorted(d for d in dirs if not d.startswith(".") and d not in EXCLUDED_DIRS
-                         and not (has_skill and d in SUPPORT_DIRS))
-        if not has_skill:
-            continue
-        path = Path(dirpath) / "SKILL.md"
+    for path in iter_skill_files(root):
         try:
             text = path.read_text(encoding="utf-8-sig", errors="replace")
         except OSError:
             continue
         fm = parse_frontmatter(text)
-        name = str(fm.get("name") or "").strip() or Path(dirpath).name
+        name = str(fm.get("name") or "").strip() or path.parent.name
         if name in disabled or name in seen:
             continue
         seen.add(name)
