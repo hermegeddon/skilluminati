@@ -27,6 +27,7 @@ Decisions:
 
 from __future__ import annotations
 
+import contextvars
 import datetime as dt
 import hashlib
 import inspect
@@ -644,6 +645,8 @@ class RealRunner:
             raise sb_llm.ModelMismatch(rec.error)  # the fallback call is already billed: stop now
         if rec.error_type == sb_llm.RUNAWAY:  # logged above (text cut); stop the run, never judge it
             raise sb_llm.runaway_stop(rec)
+        if rec.error:
+            rec.error = _sanitize_tracked_error(rec.error_type, rec.error)
         return rec
 
     def _subject(self, messages: list[dict[str, Any]], meta: dict[str, Any], label: str) -> sb_llm.CallRecord:
@@ -714,6 +717,13 @@ class RealRunner:
 
     # -- one pair ---------------------------------------------------------------
 
+    @staticmethod
+    def _pair_arm(rec: sb_llm.CallRecord) -> dict[str, Any]:
+        d = rec.to_dict()
+        if d.get("error"):
+            d["error"] = _sanitize_tracked_error(d.get("error_type"), d["error"])
+        return d
+
     def _pair(self, task: dict[str, Any], skill: str, msgs_x: list[dict[str, Any]], msgs_y: list[dict[str, Any]],
               system_prompt: str, cell: str, label_x: str, label_y: str) -> dict[str, Any]:
         th = task_hash(task)
@@ -723,7 +733,7 @@ class RealRunner:
         request = judge_request(msgs_x)  # the same text for both arms: the skill pair has no words
         pair: dict[str, Any] = {"cell": cell, "skill": skill, "mode": task["mode"], "task_hash": th,
                                 "session_id": task.get("session_id"), "load_message_id": task.get("load_message_id"),
-                                "user_turn": request, "arms": {label_x: rec_x.to_dict(), label_y: rec_y.to_dict()},
+                                "user_turn": request, "arms": {label_x: self._pair_arm(rec_x), label_y: self._pair_arm(rec_y)},
                                 "tool_driven": task.get("tool_driven") is True}
         if not (rec_x.ok and rec_y.ok):
             pair.update(outcome="error", judge=None, error="subject call failed")
@@ -748,13 +758,18 @@ class RealRunner:
         return pair
 
     def _run_pairs(self, jobs: list[Callable[[], dict[str, Any]]]) -> list[dict[str, Any]]:
-        """Run the pairs on ``workers`` threads. On the first stop (``RunStop``) the stop flag is set,
-        jobs not yet started are cancelled and jobs already started halt before their next call."""
+        """Run the pairs on ``workers`` threads under the caller's contextvars. On the first stop
+        or fatal error, pending jobs are cancelled and fatal errors take precedence over stops."""
         out: list[dict[str, Any]] = []
         stop = threading.Event()
 
         def guarded(job: Callable[[], dict[str, Any]]) -> dict[str, Any]:
             if stop.is_set():
+                fatal = getattr(getattr(self, "llm", None), "fatal", None)
+                if isinstance(fatal, sb_llm.RunFailure):
+                    raise sb_llm.RunFailure(fatal.error_code, str(fatal)) from fatal.__cause__
+                if isinstance(fatal, BaseException):
+                    raise fatal
                 raise sb_llm.StopRequested(self.stopped_reason or "run stopped")
             try:
                 return job()
@@ -762,22 +777,33 @@ class RealRunner:
                 self.stopped_reason = self.stopped_reason or f"{type(exc).__name__}: {exc}"
                 stop.set()
                 raise
+            except BaseException:
+                stop.set()
+                raise
 
-        first: Optional[BaseException] = None
+        first_stop: Optional[BaseException] = None
+        first_fatal: Optional[BaseException] = None
         with ThreadPoolExecutor(max_workers=max(1, self.cfg.workers)) as ex:
-            futures = [ex.submit(guarded, j) for j in jobs]
+            futures = [ex.submit(contextvars.copy_context().run, guarded, j) for j in jobs]
             for f in futures:
                 try:
                     out.append(f.result())
-                except CancelledError:  # cancelled by the first stop below; that stop is raised after the loop
+                except CancelledError:  # cancelled by the first stop or fatal error; raised after the loop
                     continue
                 except sb_llm.RunStop as exc:
-                    first = first or exc
+                    first_stop = first_stop or exc
                     stop.set()
                     for g in futures:
                         g.cancel()
-        if first is not None:
-            raise first
+                except BaseException as exc:
+                    first_fatal = first_fatal or exc
+                    stop.set()
+                    for g in futures:
+                        g.cancel()
+        if first_fatal is not None:
+            raise first_fatal
+        if first_stop is not None:
+            raise first_stop
         return out
 
     # -- a skill ------------------------------------------------------------------

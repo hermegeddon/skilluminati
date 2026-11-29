@@ -781,7 +781,11 @@ class SelfTest:
         except (sb_runner.CapExceeded, sb_runner.UsageLimit, sb_llm.RunStop) as exc:
             out["stopped_early"] = {"reason": type(exc).__name__, "error": str(exc)}
             self.log(f"[stop] {type(exc).__name__}: {exc}")
-        except Exception as exc:  # keep partial results, say so
+        except sb_llm.RunFailure:
+            raise
+        except Exception as exc:  # dev harness keeps partial results; product runs persist failure.json
+            if self.product:
+                raise
             out["stopped_early"] = {"reason": f"unexpected {type(exc).__name__}", "error": str(exc)}
             self.log(f"[stop] unexpected {type(exc).__name__}: {exc}")
         return self._finish(out, started, expected, before)

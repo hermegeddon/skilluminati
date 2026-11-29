@@ -67,7 +67,8 @@ def live_skill_file(skill: str, source: Any = None) -> Optional[Path]:
 
 def live_skill_sha256(skill: str, source: Any = None, *, fresh: bool = False) -> Optional[str]:
     """The fingerprint of the skill file on disk now (cached ``LIVE_TTL_S``). None when not found."""
-    key = (str(skill), "pack" if is_pack(source) else "history")
+    from . import paths as sb_paths
+    key = (str(sb_paths.hermes_home()), str(skill), "pack" if is_pack(source) else "history")
     hit = _live_cache.get(key)
     if hit and not fresh and time.monotonic() - hit[0] < LIVE_TTL_S:
         return hit[1]

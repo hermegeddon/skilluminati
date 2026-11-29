@@ -62,6 +62,53 @@ class RunFailure(RuntimeError):
         self.error_code = error_code
 
 
+_FATAL_SCOPE_ERRORS = frozenset({
+    "UnscopedSecretError", "ScopeSwitchRefused", "PluginHostUnavailable",
+    "PluginHostUnsupported", "PluginHomeMoved",
+})
+_FATAL_AUTH_ERRORS = frozenset({
+    "AuthError", "AuthenticationError", "PermissionDeniedError",
+    "ProviderNotConfiguredError", "ProviderCredentialsExhaustedError",
+    "AuxiliaryClientUnavailable",
+})
+_RATE_LIMIT_CODES = frozenset({"codex_rate_limited", "model_rate_limited"})
+
+
+def exc_type_name(exc: BaseException) -> str:
+    """Effective exception class name, unwrapping PluginHost wire wrappers without core imports."""
+    raw = type(exc).__name__
+    if raw == "PluginHostError":
+        remote = getattr(exc, "type_name", None)
+        if isinstance(remote, str) and remote.isidentifier():
+            return remote
+    if isinstance(exc, PermissionError) and str(exc).startswith("PluginLlmTrustError:"):
+        return "PluginLlmTrustError"
+    return raw
+
+
+def is_usage_limit_error(exc: BaseException) -> bool:
+    """True when ``exc`` signals a transient rate, quota, or pool cooldown limit."""
+    if not getattr(exc, "relogin_required", False) and getattr(exc, "code", None) in _RATE_LIMIT_CODES:
+        return True
+    return bool(USAGE_LIMIT_RE.search(str(exc)))
+
+
+def fatal_llm_error_code(exc: BaseException) -> Optional[str]:
+    """Closed failure error_code when ``exc`` is a non-recoverable host/scope/auth failure, else None."""
+    eff = exc_type_name(exc)
+    if eff == "PluginLlmTrustError":
+        return "llm_trust_denied"
+    if is_usage_limit_error(exc):
+        return None
+    if eff in _FATAL_SCOPE_ERRORS:
+        return "llm_scope_error"
+    if isinstance(exc, LookupError) and "is not loaded in this host" in str(exc):
+        return "llm_scope_error"
+    if eff in _FATAL_AUTH_ERRORS:
+        return "llm_auth_failed"
+    return None
+
+
 #: The output cap is passed down but NOT honoured below the plugin on every route (Claude Agent SDK route:
 #: 128,000 output tokens returned for a 600-token cap). So the plugin never trusts it: a subject answer
 #: whose visible text is over ``RUNAWAY_MAX_CHARS`` characters is a failed call. The token count is not
@@ -222,6 +269,7 @@ class CommandGuard:
         self.now = ""  # the call going now (its purpose label), for the live popup
         self.now_since = 0.0  # when that call started (time.monotonic)
         self.stop = threading.Event()
+        self.fatal: Optional[RunFailure] = None
         self.reason: Optional[str] = None
         self.active_model: Optional[str] = None
         self.models_seen: dict[str, int] = {}
@@ -234,10 +282,22 @@ class CommandGuard:
                 self.stop.set()
         return exc
 
+    def fail(self, code: str, label: str = "") -> RunFailure:
+        with self._lock:
+            if self.fatal is None:
+                self.fatal = RunFailure(code, label or code)
+                self.reason = label or code
+                self.stop.set()
+            return self.fatal
+
     def complete(self, messages, *, provider=None, model=None, **kw):
         with self._lock:
+            if self.fatal is not None:
+                raise RunFailure(self.fatal.error_code, str(self.fatal)) from self.fatal.__cause__
             if self.stop.is_set():
                 raise StopRequested(self.reason or "run stopped")
+            if self.llm is None:
+                raise self.fail("llm_scope_error", "PluginLlmUnavailable")
             if self.used >= self.cap:
                 exc = CapExceeded(f"hard cap {self.cap} reached after {self.used} calls")
                 self.reason = f"CapExceeded: {exc}"
@@ -250,11 +310,10 @@ class CommandGuard:
         except (RunStop, RunFailure):
             raise
         except Exception as exc:
-            if type(exc).__name__ == "PluginLlmTrustError":
-                self.stop.set()
-                self.reason = "PluginLlmTrustError"
-                raise RunFailure("llm_trust_denied") from exc
-            if USAGE_LIMIT_RE.search(str(exc)):
+            fatal_code = fatal_llm_error_code(exc)
+            if fatal_code is not None:
+                raise self.fail(fatal_code, exc_type_name(exc)) from exc
+            if is_usage_limit_error(exc):
                 raise self.halt(UsageLimit(str(exc))) from exc
             raise
         finally:

@@ -155,6 +155,8 @@ FAILURE_REASONS = {
     "rubric_invalid": "The bundled judging rubric is missing or failed its checksum check. Reinstall the plugin.",
     "name_leak": "Redaction check halted the run because a deny-list name remained in an outgoing prompt.",
     "llm_trust_denied": "Hermes refused a model call under plugins.entries.skilluminati.llm. Check allowed_models and override settings.",
+    "llm_scope_error": "Hermes could not bind this profile's credentials or plugin host for the run. Restart the gateway and try again.",
+    "llm_auth_failed": "Hermes could not authenticate with your configured model provider. Check your login or API key and try again.",
     "provider_error": "A model call failed unexpectedly before a verdict could be saved. Check your active provider and try again.",
     "io_error": "A run file could not be read or written under plugin-data. Check disk space and permissions.",
     "internal_error": "An unexpected internal error stopped the run before a verdict could be saved. Check the gateway log.",

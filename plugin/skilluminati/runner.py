@@ -391,10 +391,12 @@ class Runner:
             for model_label in self.cfg.subject_models:
                 self.log(f"[aa] {model_label}")
                 results["aa"][model_label] = self.run_aa(model_label)
-        except (CapExceeded, UsageLimit) as exc:
+        except (CapExceeded, UsageLimit, sb_llm.RunStop) as exc:
             self.stopped = {"reason": type(exc).__name__, "error": str(exc)}
             results["stopped_early"] = self.stopped
             self.log(f"[stop] {type(exc).__name__}: {exc}")
+        except sb_llm.RunFailure:
+            raise
         except Exception as exc:  # any other failure: keep the partial results, say so, do not hide it
             self.stopped = {"reason": f"unexpected {type(exc).__name__}", "error": str(exc)}
             results["stopped_early"] = self.stopped

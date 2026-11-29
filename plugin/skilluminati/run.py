@@ -405,30 +405,59 @@ def failure_reason(error_code: str, skill: Optional[str] = None) -> str:
 def classify_failure(exc: BaseException, *, skill: Optional[str] = None, stage: str = "setup") -> tuple[str, str, str]:
     """Map ``exc`` to ``(error_code, safe_error_type, sanitized_reason)``. Never includes raw ``str(exc)``."""
     import re
-    raw_type = type(exc).__name__
-    safe_type = raw_type if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,63}", raw_type) else "RuntimeError"
+    cause = exc.__cause__ if isinstance(exc, sb_llm.RunFailure) and exc.__cause__ is not None else exc
+    eff_type = sb_llm.exc_type_name(cause)
+    safe_type = eff_type if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,63}", eff_type) else "RuntimeError"
     explicit = getattr(exc, "error_code", None)
+    fatal_code = sb_llm.fatal_llm_error_code(cause)
     if isinstance(explicit, str) and explicit in sb_copy.FAILURE_REASONS:
         code = explicit
-    elif raw_type == "PluginLlmTrustError":
-        code = "llm_trust_denied"
-    elif raw_type == "NameLeak":
+    elif fatal_code is not None and fatal_code in sb_copy.FAILURE_REASONS:
+        code = fatal_code
+    elif eff_type == "NameLeak":
         code = "name_leak"
-    elif raw_type == "PackError":
+    elif eff_type == "PackError":
         code = "pack_invalid"
-    elif raw_type == "RubricTampered" or (isinstance(exc, AssertionError) and "rubric" in raw_type.lower()):
+    elif eff_type == "RubricTampered" or (isinstance(cause, AssertionError) and "rubric" in eff_type.lower()):
         code = "rubric_invalid"
-    elif isinstance(exc, FileNotFoundError):
+    elif isinstance(cause, FileNotFoundError):
         code = "skill_unreadable" if stage == "setup" and skill else "io_error"
-    elif isinstance(exc, PermissionError):
+    elif isinstance(cause, PermissionError):
         code = "skill_unreadable" if stage == "setup" and skill else "io_error"
-    elif isinstance(exc, OSError):
+    elif isinstance(cause, OSError):
         code = "io_error"
     elif stage in {"replay", "judge"}:
         code = "provider_error"
     else:
         code = "internal_error"
     return code, safe_type, failure_reason(code, skill)
+
+
+_POST_CALL_ERRORS = frozenset({sb_llm.EMPTY_ANSWER, sb_llm.RUNAWAY, "ModelMismatch"})
+
+
+def _is_provider_exception_call(row: Mapping[str, Any]) -> bool:
+    return not row.get("ok") and str(row.get("error_type") or "") not in _POST_CALL_ERRORS
+
+
+def _require_provider_reply(result_dict: Mapping[str, Any], calls: list[Mapping[str, Any]]) -> None:
+    """Fail the run when provider/judge exceptions prevented every usable comparison."""
+    if result_dict.get("stopped_early") or result_dict.get("skipped") or not calls:
+        return
+    if all(_is_provider_exception_call(c) for c in calls):
+        raise sb_llm.RunFailure("provider_error")
+    judge_calls = [c for c in calls if c.get("role") == "judge"]
+    if judge_calls and all(_is_provider_exception_call(c) for c in judge_calls):
+        raise sb_llm.RunFailure("provider_error")
+    for summary in (result_dict.get("per_skill") or {}).values():
+        if not isinstance(summary, Mapping) or int(summary.get("n_tasks") or 0) <= 0:
+            continue
+        comb = summary.get("combined") or {}
+        judged = int(comb.get("wins") or 0) + int(comb.get("losses") or 0) + int(comb.get("ties") or 0)
+        empty_ans = int((summary.get("tools") or {}).get("empty_answer") or 0)
+        unread = int(summary.get("n_unread") or 0)
+        if judged == 0 and empty_ans == 0 and unread == 0:
+            raise sb_llm.RunFailure("provider_error")
 
 
 def popup_preflight(exc: PreflightError) -> str:
@@ -766,6 +795,7 @@ def run_selftest(ctx: Any, args: list[str], *, session_id: str = "") -> str:
             sb_paths.private_file(out_dir / name)
         holder["stage"] = "replay"
         result = test.run()
+        _require_provider_reply(result, test.caller.calls)
         holder["stage"] = "finalize"
         stamp_selftest_models(result, test.caller.calls, guard)
         agg = st.aggregate({pl["run"]: result}, fixtures_dir=sb_paths.FIXTURES_DIR)
@@ -1138,6 +1168,7 @@ def _verdict_work(pl: Mapping[str, Any], skill: str, guard: sb_llm.CommandGuard,
         holder["runner"] = runner
         holder["stage"] = "replay"
     results = runner.run()
+    _require_provider_reply(results, runner.calls)
     if holder is not None:
         holder["stage"] = "finalize"
     results["counts"] = {k: pl["counts"].get(k) for k in ("uses", "eligible", "tested")}

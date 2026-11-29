@@ -78,3 +78,4 @@ tests/test_v021_lost_clean.py
 tests/test_v021_judge_docs.py
 tests/test_v022_linked_skills.py
 tests/test_v022_failures.py
+tests/test_v022_multiplex_scope.py
