@@ -8,7 +8,7 @@ import json
 import os
 import re
 import sqlite3
-import stat
+import subprocess
 import sys
 import tempfile
 import threading
@@ -23,7 +23,7 @@ if str(PLUGIN_DIR) not in sys.path:
     sys.path.insert(0, str(PLUGIN_DIR))
 
 from skilluminati import commands, llm as sb_llm, paths, realrun, run, selftest  # noqa: E402
-from tests import test_selftest as T  # noqa: E402  (fake subject + judges keyed on the planted fixtures)
+from tests import assert_private_dir, assert_private_file, test_selftest as T  # noqa: E402  (fake subject + judges keyed on the planted fixtures)
 
 ACTIVE = "claude-haiku-5-5"
 
@@ -229,8 +229,8 @@ class SelftestTests(HomeCase):
         self.assertIn("3 of 3 as expected", out)
         runs = list((self.home / "plugin-data" / "skilluminati" / "runs").iterdir())
         self.assertEqual(len(runs), 1)
-        self.assertEqual(stat.S_IMODE(runs[0].stat().st_mode), 0o700)
-        self.assertEqual(stat.S_IMODE((runs[0] / "prompts-quick.jsonl").stat().st_mode), 0o600)
+        assert_private_dir(self, runs[0])
+        assert_private_file(self, runs[0] / "prompts-quick.jsonl")
 
     def test_usage_limit_halts_the_selftest(self):
         class Limited(ActiveLlm):
@@ -349,6 +349,45 @@ class VerdictTests(HomeCase):
         # relative skill path only: no home directory in any prompt
         self.assertFalse(any(str(self.home) in json.dumps(m) for m, _ in llm.calls))
 
+
+class PrivateModeTests(HomeCase):
+    def test_private_helpers_accept_private_paths_and_reject_open_ones(self):
+        run_dir = paths.new_run_dir("verdict-x", "20261130-000000")
+        assert_private_dir(self, run_dir)
+        priv = paths.private_file(run_dir / "prompts.jsonl")
+        assert_private_file(self, priv)
+
+        read_only = run_dir / "readonly.jsonl"
+        read_only.write_text("x", encoding="utf-8")
+        os.chmod(read_only, 0o400)
+        self.addCleanup(lambda: os.chmod(read_only, 0o600) if read_only.exists() else None)
+        with self.assertRaises(AssertionError):
+            assert_private_file(self, read_only)
+        paths.private_file(read_only)
+        assert_private_file(self, read_only)
+
+        open_dir = self.home / "open-dir"
+        if os.name == "nt":
+            open_dir.mkdir()
+        else:
+            old_umask = os.umask(0)
+            try:
+                open_dir.mkdir(mode=0o755)
+            finally:
+                os.umask(old_umask)
+        if os.name != "nt" or sys.version_info >= (3, 12):
+            with self.assertRaises(AssertionError):
+                assert_private_dir(self, open_dir)
+
+        world_file = run_dir / "world.jsonl"
+        world_file.write_text("x", encoding="utf-8")
+        if os.name == "nt":
+            subprocess.run(["icacls", str(world_file), "/grant", "*S-1-1-0:(R)", "/Q"],
+                           check=True, capture_output=True)
+        else:
+            os.chmod(world_file, 0o644)
+        with self.assertRaises(AssertionError):
+            assert_private_file(self, world_file)
 
 
 if __name__ == "__main__":

@@ -12,7 +12,6 @@ from __future__ import annotations
 
 import json
 import os
-import stat
 import subprocess
 import sys
 import tempfile
@@ -24,7 +23,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
-from tests import test_run as R  # noqa: E402  (FakeCtx, ActiveLlm, HomeCase; puts plugin/ on sys.path)
+from tests import assert_private_file, test_run as R  # noqa: E402  (FakeCtx, ActiveLlm, HomeCase; puts plugin/ on sys.path)
 from tests.test_fix_runaway import LiveCtx  # noqa: E402  (a chat that takes posted messages: Desktop)
 
 from skilluminati import commands, copy as sb_copy, paths, report, run, tools  # noqa: E402
@@ -215,7 +214,7 @@ class EventTests(R.HomeCase):
         self.assertEqual((session_id, kind, skill), ("local-abc123", "selftest", None))
         rep = run_dir / "report.md"
         self.assertTrue(rep.is_file())
-        self.assertEqual(stat.S_IMODE(rep.stat().st_mode), 0o600)
+        assert_private_file(self, rep)
         self.assertIn("3 of 3 as expected", rep.read_text())
         self.assertTrue(any("as expected" in p for p in ctx.posted), ctx.posted)
 

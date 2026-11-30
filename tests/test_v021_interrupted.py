@@ -9,7 +9,6 @@ from __future__ import annotations
 import importlib
 import json
 import os
-import stat
 import sys
 import tempfile
 import time
@@ -20,6 +19,8 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
+
+from tests import assert_private_file  # noqa: E402
 
 report = importlib.import_module("plugin.skilluminati.report")
 run = importlib.import_module("plugin.skilluminati.run")
@@ -65,7 +66,7 @@ class MarkInterrupted(unittest.TestCase):
         self.assertEqual(lines[0], "[plan] x: 12 tasks")
         note = d / "NOTE.txt"
         self.assertEqual(note.read_text(encoding="utf-8").strip(), sb_copy.INTERRUPTED_NOTE)
-        self.assertEqual(stat.S_IMODE(note.stat().st_mode), 0o600)
+        assert_private_file(self, note)
         self.assertFalse((d / "result.json").exists())
 
     def test_idempotent(self):
